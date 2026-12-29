@@ -199,6 +199,39 @@ function runSMC(lastClosed = false) {
   if (typeof SMC === "undefined" || c.length < 30 || S.h4.length < 10) { S.smc = null; return; }
   // chỉ dùng nến ĐÃ ĐÓNG (bỏ nến đang chạy) để không vẽ lại
   S.smc = SMC.analyze(lastClosed ? c : c.slice(0, -1), S.h4, H4_SEC, smcCfg());
+  drawH4Plan();
+}
+// 26/12 (người dùng): BƯỚC 1 luôn nhìn H4 → chọn 1 trong 5 chiến lược rồi mới soi setup. Khớp bảng BƯỚC 1 của BILDOL SMC FB 12-26 AQ.
+// Premium/Discount theo CẢ ĐOẠN OF chính thức (giảm: LH → đáy thấp nhất sau đó; tăng: HL → đỉnh cao nhất). CHỈ HIỂN THỊ, không tạo tín hiệu.
+function h4Plan(h, px, eq) {
+  if (!h || h.length < 10) return null;
+  const ms = SMC.structure(h, eq), dir = SMC.mainStruct(h, ms, eq).dir, n = h.length;
+  const bf = (i) => i > 0 && h[i].close > h[i - 1].high && h[i].close > h[i].open, tf = (i) => i > 0 && h[i].close < h[i - 1].low && h[i].close < h[i].open;
+  const A = { 1: null, "-1": null }; let z = 0, T = null, B = null;
+  for (let i = 0; i < n; i++) {
+    if (A[1] && h[i].close < A[1].ext) A[1] = null;
+    if (A[-1] && h[i].close > A[-1].ext) A[-1] = null;
+    const f = bf(i) ? 1 : tf(i) ? -1 : 0;
+    if (f && f !== z) {
+      let q = i - 1; while (q > 0 && i - q < 60 && !(f === 1 ? bf(q) : tf(q))) q--;
+      let e = f === 1 ? h[i].low : h[i].high; for (let j = Math.max(q, 0); j < i; j++) e = f === 1 ? Math.min(e, h[j].low) : Math.max(e, h[j].high);
+      const pos = T != null && T > B ? (e - B) / (T - B) : null;
+      A[f] = { ext: e, ok: pos == null || (f === 1 ? pos < 0.5 : pos >= 0.5) }; z = f;
+    }
+    const m = ms[i]; if (m && m.trend && m.extHi > m.extLo) { T = m.extHi; B = m.extLo; }
+  }
+  const pct = T != null && T > B ? (px - B) / (T - B) : null, pd = pct == null ? 0 : pct >= 0.5 ? -1 : 1, d = dir[n - 1] || 0;
+  const live = (g) => !!(A[g] && A[g].ok), zo = z !== 0 && (live(z) || !live(-z)) ? z : 0;
+  const g = pd && live(pd) ? pd : zo, k = g && g === pd && d ? g : 0;
+  const name = !k ? "ĐỨNG NGOÀI" : k === 1 ? (d === 1 ? "ONLY BUY" : "BUY TO SELL") : d === -1 ? "ONLY SELL" : "SELL TO BUY";
+  const todo = !k ? "Chưa rõ hướng: không soi khung nhỏ" : k === 1 ? (d === 1 ? "Chỉ chờ Buy" : "Buy nhịp hồi, chốt khi lên Premium rồi chờ Sell") : d === -1 ? "Chỉ chờ Sell" : "Sell nhịp hồi, chốt khi về Discount rồi chờ Buy";
+  return { k, name, todo, d, z, pct, T, B };
+}
+function drawH4Plan() {
+  const el = $("#h4plan"), c = S.candles[S.candles.length - 1]; if (!el || !c) return;
+  const p = h4Plan(S.h4.filter((x) => x.time + H4_SEC <= nowSec()), c.close, smcCfg().eqTol); el.hidden = !p; if (!p) return;
+  el.className = "h4plan " + (p.k === 1 ? "buy" : p.k === -1 ? "sell" : "out");
+  el.innerHTML = `<b>BƯỚC 1 · ${p.name}</b><span>H4: cấu trúc ${p.d === 1 ? "TĂNG" : p.d === -1 ? "GIẢM" : "chưa rõ"} · nến tạo ${p.z === 1 ? "ĐÁY" : p.z === -1 ? "ĐỈNH" : "–"}${p.pct == null ? "" : ` · ${p.pct >= 0.5 ? "Premium" : "Discount"} ${Math.round(p.pct * 100)}% của ${p.B.toFixed(0)}–${p.T.toFixed(0)}`}</span><span>${p.todo}</span>`;
 }
 function demoHistory() {
   const step = TF_SEC[S.tf], now = Math.floor(nowSec() / step) * step;
@@ -544,6 +577,28 @@ function drawSMC(ctx, plotW, plotH) {
       ctx.fillStyle = C.mag; ctx.fillText(`${L.n >= 2 ? (kind === "đỉnh" ? "EQH×" : "EQL×") + L.n : "$ " + kind} ${f(L.p)}`, plotW - 6, y - 7);
     }
   }
+  // 16/12 (a): đường EQH/EQL đã bị quét — dừng ở cây quét, nét gạch; ẩn khi giá đóng cửa vượt (sweepsShow đã lọc)
+  for (const w of R.sweepsShow || []) {
+    const q = w.eq || w.nr; // 17/12: cả đường $ đỉnh/đáy gần nhất đã quét
+    if (!q || !c[q.i0] || !c[w.i]) continue;
+    const y = Yr(q.p); if (y == null || y < 0 || y > plotH) continue;
+    hline(ctx, y, X(c[q.i0].time), X(c[w.i].time), C.mag, w.eq ? 1.4 : 1, [6, 3], 0.55);
+  }
+  // 16/12 Risk Entry sau quét (CHƯA kiểm chứng): vùng Limit đang chờ / lệnh đang chạy; lệnh đã xong chỉ để nhãn nhỏ
+  ctx.font = "700 11px 'IBM Plex Mono', monospace"; ctx.textBaseline = "middle"; ctx.textAlign = "left";
+  for (const o of (R.re || []).slice(-60)) {
+    if (!c[o.i]) continue;
+    const x0 = X(c[o.i].time), col = o.side === "BUY" ? C.up : C.down;
+    if (o.status === "pending" || o.status === "open") {
+      for (const [p, lab, cc, dash] of [[o.entry, `RE ${o.side} ${o.status === "pending" ? "LIMIT" : "ĐANG CHẠY"} ${f(o.entry)} · ${o.rr.toFixed(1)}R`, col, []], [o.sl, `RE SL ${f(o.sl)}`, C.down, [4, 3]], [o.tp1, `RE TP1 ${f(o.tp1)}`, C.up, [4, 3]]]) {
+        const y = Yr(p); if (y == null || y < 0 || y > plotH) continue;
+        hline(ctx, y, x0, plotW, cc, 1.1, dash, 0.9); ctx.fillStyle = cc; ctx.fillText(lab, x0 + 4, y - 7);
+      }
+    } else if (o.status === "tp" || o.status === "sl") {
+      const y = Yr(o.entry); if (y == null || y < 0 || y > plotH) continue;
+      ctx.fillStyle = o.status === "tp" ? C.up : C.down; ctx.globalAlpha = 0.75; ctx.fillText(`RE ${o.status === "tp" ? "✓" : "✗"}`, x0 + 2, y); ctx.globalAlpha = 1;
+    }
+  }
   // KB4 chờ: chỉ setup mới nhất của khung đang xem
   if (R.kb4 && R.kb4.hi != null) {
     const K = R.kb4, sell = K.side === "SELL";
@@ -585,9 +640,9 @@ function drawSMC(ctx, plotW, plotH) {
     const yy = Yr(w.p); if (yy == null || yy < 0 || yy > plotH || !c[w.from] || !c[w.i]) continue;
     hline(ctx, yy, X(c[w.from].time), X(c[w.i].time), C.mag, 1, [4, 3], 0.8);
   }
-  // trendline nối 2 đỉnh/đáy chính thức
-  if (R.tl && c[R.tl.a.i] && c[R.tl.b.i]) {
-    const xa = X(c[R.tl.a.i].time), ya = Yr(R.tl.a.p), xb = X(c[R.tl.b.i].time), yb = Yr(R.tl.b.p);
+  // trendline nối 2 đỉnh/đáy chính thức (16/12: cả TL đỉnh lẫn TL đáy, mọi chiều)
+  for (const T of [R.tl, R.tlB]) if (T && c[T.a.i] && c[T.b.i]) {
+    const xa = X(c[T.a.i].time), ya = Yr(T.a.p), xb = X(c[T.b.i].time), yb = Yr(T.b.p);
     if (ya != null && yb != null && xb > xa) {
       const k = (yb - ya) / (xb - xa);
       ctx.save(); ctx.strokeStyle = C.mag; ctx.globalAlpha = 0.8; ctx.lineWidth = 1.2; ctx.setLineDash([]);

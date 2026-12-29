@@ -35,8 +35,8 @@ const SMC = (() => {
       if (bf) lastBfI = b;
       if (tf) lastTfI = b;
       // nến tạo đỉnh/đáy đang hình thành vươn xa hơn -> dời cực trị của nó
-      if (lastF === -1 && tTop != null && k.high > tTop) { tTop = k.high; tTopI = b; topCf = false; }
-      if (lastF === 1 && tBot != null && k.low < tBot) { tBot = k.low; tBotI = b; botCf = false; }
+      if (lastF === -1 && tTop != null && k.high > tTop && !(k.high - tTop <= EQ && k.close <= tTop)) { tTop = k.high; tTopI = b; topCf = false; }
+      if (lastF === 1 && tBot != null && k.low < tBot && !(tBot - k.low <= EQ && k.close >= tBot)) { tBot = k.low; tBotI = b; botCf = false; }
       if (tf) {
         if (lastF !== -1) {
           tTop = hiRun; tTopI = hiRunI; topCf = false; lastF = -1; fm = -1;
@@ -166,37 +166,66 @@ const SMC = (() => {
       for (const x of s) { const last = g[g.length - 1]; if (last && x.p - last.lo <= opt.eqTol) { last.m.push(x); last.hi = x.p; } else g.push({ lo: x.p, hi: x.p, m: [x] }); }
       return g.map((q) => ({ p: top ? q.hi : q.lo, n: q.m.length, key: q.m.map((x) => x.i).sort((a, b) => a - b).join(","), m: q.m }));
     };
+    // 16/12 (người dùng): $ = đỉnh/đáy GẦN NHẤT còn hiệu lực; đã bị quét (hoặc phá) thì lấy đỉnh/đáy liền kề trước
+    const kOf = (top, p, i) => (top ? "T" : "B") + i + "@" + p;
+    // 16/12 20:12: TL vừa hình thành phải kiểm lại các nến từ sau điểm thứ 2 tới cây `upto` — đã có cây đóng cửa vượt đường thì TL sinh ra đã bị phá
+    const tlChk = new Set();
+    const tlBroke = (P, top, upto) => {
+      if (P.length < 2) return false;
+      const a = P[P.length - 2], b = P[P.length - 1]; if (!(b.i > a.i)) return false;
+      const sl = (b.p - a.p) / (b.i - a.i);
+      for (let j = Math.max(b.i + 1, upto - 999); j <= upto; j++) { const v = b.p + sl * (j - b.i), cj = c[j].close; if (top ? cj > v : cj < v) return true; }
+      return false;
+    };
     const levels = (pm, i, top) => {
       const off = top ? offT : offB, L = [];
       let near = top ? pm.up : pm.dn, nearI = top ? pm.upI : pm.dnI;
+      if (near != null && taken.has(kOf(top, near, nearI))) { near = null; nearI = null; }
+      if (near == null) nearI = null; // 23/12: sau CHoCH/BOS mốc up/dn bị xoá giá nhưng chỉ số nến còn cũ → chặn mất đỉnh/đáy gần nhất còn hiệu lực (ca 23/11 08:15 TVC M15, đỉnh 3626.741); Pine không bị
       // Luật B.1 "đỉnh/đáy gần nhất" tính cả đỉnh/đáy TẠM đã hình thành đủ (A.7). pm.up/pm.dn là mốc
       // dùng để phá cấu trúc, trong xu hướng tăng nó đứng im ở đáy chính thức rất xa; đáy thật sự gần
       // nhất là đỉnh/đáy tạm mới hơn đang nằm trong off. Mức trong off đứng một mình trước đây chỉ
       // tham gia nhóm "2-3-4 bằng nhau", không bao giờ thành mức quét.
-      if (opt.liqTemp !== false) for (const x of off) if (nearI == null || x.i > nearI) { near = x.p; nearI = x.i; }
+      if (opt.liqTemp !== false) for (const x of off) if (!taken.has(kOf(top, x.p, x.i)) && (nearI == null || x.i > nearI)) { near = x.p; nearI = x.i; }
       const cand = near != null && !off.some((x) => x.i === nearI) ? [...off, { p: near, i: nearI }] : off;
-      for (const q of groups(cand, top)) if (q.n >= 2) L.push({ p: q.p, key: (top ? "EH" : "EL") + q.key, txt: `${q.n} ${top ? "đỉnh" : "đáy"} bằng nhau ${q.p.toFixed(2)}`, n: q.n, i: Math.min(...q.m.map((x) => x.i)) });
+      for (const q of groups(cand, top)) if (q.n >= 2) L.push({ p: q.p, key: (top ? "EH" : "EL") + q.key, txt: `${q.n} ${top ? "đỉnh" : "đáy"} bằng nhau ${q.p.toFixed(2)}`, n: q.n, i: Math.min(...q.m.map((x) => x.i)), m: q.m });
       if (near != null && !L.some((x) => Math.abs(x.p - near) <= opt.eqTol))
         L.push({ p: near, key: (top ? "T" : "B") + nearI + "@" + near, txt: `${top ? "đỉnh" : "đáy"} gần nhất ${near.toFixed(2)}`, n: 1, i: nearI });
-      const P = top ? tops : bots, okTl = opt.trendline && P.length >= 2 && (top ? pm.trend === -1 && P[P.length - 1].p < P[P.length - 2].p : pm.trend === 1 && P[P.length - 1].p > P[P.length - 2].p);
+      // 16/12–17/12 (người dùng): trendline nối 2 đỉnh (2 đáy) gần hiện tại nhất của cùng khung (cả đỉnh/đáy tạm đã hình thành đủ), KHÔNG xét xu hướng hay dốc; chênh ≤ eqTol là EQ, không phải TL
+      const P = top ? tops : bots, okTl = opt.trendline && P.length >= 2 && Math.abs(P[P.length - 1].p - P[P.length - 2].p) > opt.eqTol;
       const t = okTl ? tlAt(P, i) : null;
+      const tk = (top ? "TL" : "BL") + (P.length >= 2 ? P[P.length - 2].i + "-" + P[P.length - 1].i : "");
+      if (t != null && !taken.has(tk) && !tlChk.has(tk)) { tlChk.add(tk); if (tlBroke(P, top, i - 1)) taken.add(tk); }
       if (t != null) L.push({ p: t, key: (top ? "TL" : "BL") + P[P.length - 2].i + "-" + P[P.length - 1].i, txt: "trendline", tl: true, tla: P[P.length - 2], tlb: P[P.length - 1] });
       return L;
     };
-    let curH = [], curL = [], tl = null;
+    let curH = [], curL = [], tl = null, tlB = null;
     for (let i = 1; i < n; i++) {
       const k = c[i], m = ms[i], pm = ms[i - 1];
       const LH = levels(pm, i, true), LL = levels(pm, i, false);
       const tH = [], tL = [];
       let tlH = null, tlL = null; // 2 điểm trendline bị quét (để ẩn nhãn ✕TL khi giá đóng cửa vượt trendline sau đó — 20/11 21:18)
-      for (const L of LH) if (!taken.has(L.key) && k.high > L.p && k.close < L.p) { tH.push(L.txt); taken.add(L.key); if (L.tl) tlH = { a: L.tla, b: L.tlb }; }
-      for (const L of LL) if (!taken.has(L.key) && k.low < L.p && k.close > L.p) { tL.push(L.txt); taken.add(L.key); if (L.tl) tlL = { a: L.tla, b: L.tlb }; }
-      if (tH.length || tL.length) sw[i] = { bear: tH.length ? tH : null, bull: tL.length ? tL : null, bearTl: tlH, bullTl: tlL };
+      let eqH = null, eqL = null; // 16/12: nhóm EQH/EQL bị quét {p, i0}
+      let nrH = null, nrL = null; // 17/12: $ đỉnh/đáy gần nhất bị quét {p, i0}
+      for (const L of LH) if (!taken.has(L.key) && k.high > L.p && k.close < L.p) { tH.push(L.txt); taken.add(L.key); if (L.n === 1 && !L.tl) nrH = { p: L.p, i0: L.i }; if (L.tl) tlH = { a: L.tla, b: L.tlb }; if (L.m) { for (const x of L.m) taken.add(kOf(true, x.p, x.i)); if (!eqH || L.p > eqH.p) eqH = { p: L.p, i0: L.i }; } }
+      for (const L of LL) if (!taken.has(L.key) && k.low < L.p && k.close > L.p) { tL.push(L.txt); taken.add(L.key); if (L.n === 1 && !L.tl) nrL = { p: L.p, i0: L.i }; if (L.tl) tlL = { a: L.tla, b: L.tlb }; if (L.m) { for (const x of L.m) taken.add(kOf(false, x.p, x.i)); if (!eqL || L.p < eqL.p) eqL = { p: L.p, i0: L.i }; } }
+      // 16/12 17:58 (người dùng): TL bị phá (đóng cửa vượt giá trị TL kéo dài) → vô hiệu, ẩn
+      for (const L of LH) if (L.tl && !taken.has(L.key) && k.close > L.p) taken.add(L.key);
+      for (const L of LL) if (L.tl && !taken.has(L.key) && k.close < L.p) taken.add(L.key);
+      if (tH.length || tL.length) {
+        // 16/12 Risk Entry: thanh khoản đối diện gần nhất (còn hiệu lực) làm TP1 — quét đỉnh → mức đáy cao nhất dưới giá đóng; quét đáy → ngược lại
+        const opp = (A, below) => { let r = null; for (const L of A) if (!taken.has(L.key) && (below ? L.p < k.close && (r == null || L.p > r) : L.p > k.close && (r == null || L.p < r))) r = L.p; return r; };
+        sw[i] = { bear: tH.length ? tH : null, bull: tL.length ? tL : null, bearTl: tlH, bullTl: tlL, bearEq: eqH, bullEq: eqL, bearNr: nrH, bullNr: nrL, tpBear: tH.length ? opp(LL, true) : null, tpBull: tL.length ? opp(LH, false) : null };
+      }
       // cập nhật sau khi nến đóng: mức bị phá bằng giá đóng cửa thì bỏ; đỉnh/đáy chính thức mới thì thêm
       for (let j = offT.length - 1; j >= 0; j--) if (k.close > offT[j].p) offT.splice(j, 1);
       for (let j = offB.length - 1; j >= 0; j--) if (k.close < offB[j].p) offB.splice(j, 1);
-      if (m.nTop) { offT.push({ p: m.oTop, i: m.oTopI }); if (offT.length > 8) offT.shift(); tops.push({ p: m.oTop, i: m.oTopI }); if (tops.length > 3) tops.shift(); }
-      if (m.nBot) { offB.push({ p: m.oBot, i: m.oBotI }); if (offB.length > 8) offB.shift(); bots.push({ p: m.oBot, i: m.oBotI }); if (bots.length > 3) bots.shift(); }
+      // 16/12 sửa lỗi: đỉnh/đáy chính thức đã có trong danh sách (từ lúc là đỉnh/đáy tạm, cùng cây) thì KHÔNG thêm lần nữa — trước đây bị gộp thành EQH×2/EQL×2 giả
+      // 17/12 (người dùng): trendline nối 2 đỉnh (2 đáy) GẦN HIỆN TẠI NHẤT của cùng khung — gồm cả đỉnh/đáy tạm đã hình thành đủ, không chỉ chính thức.
+      // tops/bots giữ 3 điểm gần nhất, sắp theo cây, không trùng cây.
+      const tlAdd = (A, p, i) => { if (A.some((x) => x.i === i)) return; A.push({ p, i }); A.sort((a, b) => a.i - b.i); while (A.length > 3) A.shift(); };
+      if (m.nTop) { if (!offT.some((x) => x.i === m.oTopI)) { offT.push({ p: m.oTop, i: m.oTopI }); if (offT.length > 8) offT.shift(); } tlAdd(tops, m.oTop, m.oTopI); }
+      if (m.nBot) { if (!offB.some((x) => x.i === m.oBotI)) { offB.push({ p: m.oBot, i: m.oBotI }); if (offB.length > 8) offB.shift(); } tlAdd(bots, m.oBot, m.oBotI); }
       // Luật A.7 (chốt 28/10, làm rõ 11/11): đỉnh/đáy TẠM đã hình thành đủ cũng là thanh khoản loại 1.
       // Mốc "đủ" lấy cái nào ĐẾN TRƯỚC:
       //   - nến xác nhận (A.2): fm === 2 cho đáy, fm === -2 cho đỉnh;
@@ -207,20 +236,486 @@ const SMC = (() => {
       if (opt.liqTemp !== false) {
         const okB = m.fm === 2 || (m.fm === -1 && m.tTopI != null && m.tBotI != null && m.tBotI < m.tTopI);
         const okT = m.fm === -2 || (m.fm === 1 && m.tBotI != null && m.tTopI != null && m.tTopI < m.tBotI);
-        if (okB && m.tBot != null && m.tBotI != null && !offB.some((x) => x.i === m.tBotI)) { offB.push({ p: m.tBot, i: m.tBotI }); if (offB.length > 8) offB.shift(); }
-        if (okT && m.tTop != null && m.tTopI != null && !offT.some((x) => x.i === m.tTopI)) { offT.push({ p: m.tTop, i: m.tTopI }); if (offT.length > 8) offT.shift(); }
+        if (okB && m.tBot != null && m.tBotI != null && !offB.some((x) => x.i === m.tBotI)) { offB.push({ p: m.tBot, i: m.tBotI }); if (offB.length > 8) offB.shift(); tlAdd(bots, m.tBot, m.tBotI); }
+        if (okT && m.tTop != null && m.tTopI != null && !offT.some((x) => x.i === m.tTopI)) { offT.push({ p: m.tTop, i: m.tTopI }); if (offT.length > 8) offT.shift(); tlAdd(tops, m.tTop, m.tTopI); }
       }
       if (i === n - 1) {
         // các mức đang còn hiệu lực cho nến KẾ TIẾP (để vẽ)
         const nx = levels(m, i + 1, true).filter((L) => !taken.has(L.key)), ny = levels(m, i + 1, false).filter((L) => !taken.has(L.key));
         curH = nx.filter((L) => !L.tl).map((L) => ({ p: L.p, i: L.i, n: L.n }));
         curL = ny.filter((L) => !L.tl).map((L) => ({ p: L.p, i: L.i, n: L.n }));
-        const okD = opt.trendline && m.trend === -1 && tops.length >= 2 && tops[tops.length - 1].p < tops[tops.length - 2].p;
-        const okU = opt.trendline && m.trend === 1 && bots.length >= 2 && bots[bots.length - 1].p > bots[bots.length - 2].p;
-        tl = okD ? { a: tops[tops.length - 2], b: tops[tops.length - 1] } : okU ? { a: bots[bots.length - 2], b: bots[bots.length - 1] } : null;
+        // 16/12: TL đỉnh và TL đáy cùng lúc, không xét xu hướng; ẩn khi đã bị quét
+        const okD = opt.trendline && tops.length >= 2 && Math.abs(tops[tops.length - 1].p - tops[tops.length - 2].p) > opt.eqTol && !taken.has("TL" + tops[tops.length - 2].i + "-" + tops[tops.length - 1].i);
+        const okU = opt.trendline && bots.length >= 2 && Math.abs(bots[bots.length - 1].p - bots[bots.length - 2].p) > opt.eqTol && !taken.has("BL" + bots[bots.length - 2].i + "-" + bots[bots.length - 1].i);
+        tl = okD && !tlBroke(tops, true, i) ? { a: tops[tops.length - 2], b: tops[tops.length - 1] } : null;
+        tlB = okU && !tlBroke(bots, false, i) ? { a: bots[bots.length - 2], b: bots[bots.length - 1] } : null;
       }
     }
-    return { sw, liqH: curH, liqL: curL, tl };
+    return { sw, liqH: curH, liqL: curL, tl, tlB };
+  }
+
+  // ───── 17/12 (người dùng, CHƯA kiểm chứng): FALSE BREAK (FB) — đặc tả `bildol-fb-dac-ta-17-12.md` mục 9 ─────
+  // Viết cho Buy trong "hệ đã lật" (Sell: lật giá o/h/l/c = −, h↔l) để một logic dùng cho cả hai chiều.
+  // Kích hoạt: cú phá Major/Minor/CHoCH/False ChoCH (mainStruct) theo chiều giảm (mức = mức phá) hoặc quét thanh khoản đáy (mức = giá đóng cây quét).
+  // Sau kích hoạt: nến tạo đáy (đóng > High cây trước, nến tăng) đến TRƯỚC nến xác nhận (đóng < Low cây trước, nến giảm) → ứng viên.
+  // Đáy = Low thấp nhất từ cây phá tới cây tạo đáy. Có cây đóng cửa trên mức (từ cây tạo đáy, trước/cùng nến tạo đỉnh) → ĐÁNH DẤU FB (ở cây đáy).
+  // Đóng cửa dưới đáy → vô hiệu. Nến tạo đỉnh sau đó → Fibo (1 = đáy, 0 = Đỉnh = High cao nhất từ cây phá tới cây tạo đỉnh).
+  // E1 = giữa Low và Close cây đáy (từ lúc đánh dấu). Cây râu thủng 0.618 đóng trên 0.618 → từ cây sau: E2 0.618, E3 0.705, E4 0.79.
+  // SL = đáy − slFb (vàng 2). TP1 = 3R; TP2 = đỉnh khung đang xem cũ gần nhất phía trên; TP3 = đỉnh khung lớn (H4; chart H4 → D1) gần nhất phía trên.
+  // Ngoại lệ: chưa chạm 0.618 mà có nến tạo đáy với đáy mới cao hơn → chờ nến tạo đỉnh của nhịp mới rồi kéo Fibo mới (huỷ Limit chưa khớp).
+  function fbSetups(c, ms, L, MSE, opt = {}) {
+    const buf = opt.slFb ?? 2, tol = opt.tol ?? buf / 10, htf = opt.htfTops || null; // htfTops: [{p, t, side}] đỉnh/đáy khung lớn, t = thời điểm đã hình thành (giây)
+    const evAt = new Map();
+    for (const e of MSE) if (["Major", "Minor"].includes(e.kind)) /* 17/12 12:27: chỉ Major/Minor + quét thanh khoản */ { if (!evAt.has(e.i)) evAt.set(e.i, []); evAt.get(e.i).push(e); }
+    const out = [];
+    const mnSw = new Set((MSE.sweeps || []).map((x) => x.i + "|" + (x.side === "bot" ? 1 : -1)));
+    // 23/12 14:51 (người dùng): mỗi khung chỉ ưu tiên MỘT FB hiện nhãn mới nhất, kể cả ngược chiều → chạy song song hai chiều theo từng nến. Khớp Pine 12-23 AK.
+    const steps = [], cu = {}, fin = [];
+    for (const s of [1, -1]) {
+      const O = (i) => (s === 1 ? c[i].open : -c[i].open), H = (i) => (s === 1 ? c[i].high : -c[i].low), Lo = (i) => (s === 1 ? c[i].low : -c[i].high), C = (i) => (s === 1 ? c[i].close : -c[i].close);
+      const bf = (i) => C(i) > H(i - 1) && C(i) > O(i), tf = (i) => C(i) < Lo(i - 1) && C(i) < O(i);
+      const R = (x) => (x == null ? null : s * x); // trả về giá thật
+      const tops = []; // đỉnh (hệ lật) khung đang xem còn hiệu lực
+      const t2l = opt.tp2Tops ? [...opt.tp2Tops].sort((x, y) => x.t - y.t) : null; let t2k = 0;
+      let cand = null, cur = null, vc = null; // vc: ứng viên FB biến thể internal (18/12 10:25)
+      const placeOte = (S, j) => { const F = S.fibs[S.fibs.length - 1], lv = (r) => F.top - r * (F.top - F.bot); F.sw = true; F.swI = j; for (const [tag, r] of [["E2", 0.618], ["E3", 0.705], ["E4", 0.79]]) place(S, j, tag, lv(r)); };
+      const closeOrders = (S, j, why) => { for (const o of S.orders) if (o.st === "wait" || o.st === "pend") { o.st = "cancel"; o.end = j; o.why = why; } };
+      const place = (S, j, tag, e) => {
+        const sl = S.bot - buf, r = e - sl; if (!(r > 0)) return;
+        let tp2 = null; for (const t of tops) if (t.p > e && (tp2 == null || t.p < tp2)) tp2 = t.p;
+        let tp3 = null; if (htf) for (const t of htf) if (t.side === s && t.t <= c[j].time && s * t.p > e && (tp3 == null || s * t.p < tp3)) tp3 = s * t.p;
+        S.orders.push({ tag, i: j, e, sl, r, tp1: e + 3 * r, tp2, tp3, st: "pend", grp: S.vt ? "internal" : (S.legs || 1) > 1 ? "doiFibo" : "chuan", from: tag === "E1" || S.vt ? j + 1 : Math.max(j + 1, S.mark + 3) /* 17/12 16:37: E2–E4 khớp từ nến thứ 3 sau nến FB; 18/12 08:38: E1 không áp */, mx: -Infinity, hit2: false, hit3: false });
+      };
+      cu[s] = { get: () => cur, kill: (j) => { cur.ph = "dead"; cur.why = "có FB ngược chiều mới"; cur.endI = j; closeOrders(cur, j, "FB ngược chiều mới"); } };
+      steps.push((j) => {
+        const m = ms[j] || {};
+        // 18/12 (sửa lỗi TP2/TP3 của E1 lấy nhầm mốc vừa bị chính nến đánh dấu đóng cửa phá):
+        // bỏ mốc đã bị ĐÓNG CỬA phá bởi cây j TRƯỚC khi đặt lệnh E1 (cây j cũng là cây đánh dấu FB/biến thể ở bước 3/3b bên dưới).
+        for (let k = tops.length - 1; k >= 0; k--) if (C(j) > tops[k].p) tops.splice(k, 1);
+        // 1) cập nhật lệnh của setup hiện tại + mọi setup cũ còn lệnh mở
+        for (const S of out) if (S.side === s && S.live) {
+          for (const o of S.orders) {
+            if (j < o.from) continue;
+            if (opt.form && (S.act == null || j <= S.act)) continue; // 23/12 V1: chưa được khung neo xác nhận → chưa khớp lệnh
+            if (o.st === "pend" && Lo(j) <= o.e) { o.st = "open"; o.fill = j; }
+            if (o.st === "open") {
+              if (Lo(j) <= o.sl) { o.st = "sl"; o.end = j; }
+              else if (j > o.fill && H(j) >= o.tp1) { o.st = "tp"; o.end = j; }
+              else if (j === o.fill && C(j) >= o.tp1) { o.st = "tp"; o.end = j; }
+              o.mx = Math.max(o.mx, H(j));
+            }
+            if (o.fill != null && (o.st === "open" || o.st === "tp") && o.sl2 == null) {
+              // TP2/TP3 có chạm trước SL không (theo dõi tới khi chạm SL hoặc hết dữ liệu)
+              if (o.tp2 != null && H(j) >= o.tp2 && !(Lo(j) <= o.sl)) o.hit2 = true;
+              if (o.tp3 != null && H(j) >= o.tp3 && !(Lo(j) <= o.sl)) o.hit3 = true;
+            }
+            if (o.fill != null && Lo(j) <= o.sl) o.sl2 = j;
+          }
+          if (!S.orders.some((o) => o.st === "pend" || o.st === "open" || (o.fill != null && o.sl2 == null && o.st === "tp")) && S.ph === "dead") S.live = false;
+        }
+        // 0) 17/12 12:50: FB đã đánh dấu bị đóng cửa phá lại dưới đáy → vô hiệu + ẩn
+        for (const S of out) if (S.side === s && S.hideI == null && !S.fixed && j > S.mark) {
+          const F = S.fibs.length ? S.fibs[S.fibs.length - 1] : null; // 17/12 13:12: đóng vượt Fibo 0 → FB đã chạy, giữ nhãn
+          if (F && C(j) > F.top) S.fixed = j; else if (C(j) < S.bot0) S.hideI = j;
+        }
+        // 2) setup đang theo dõi
+        if (cur && cur.ph !== "dead") {
+          const S = cur;
+          if (C(j) < S.bot) { S.ph = "dead"; S.why = "đóng dưới đáy"; S.endI = j; closeOrders(S, j, "vô hiệu"); }
+          else if (S.ph === "top") {
+            if (tf(j)) {
+              let hi = -Infinity; for (let k = S.tdI; k <= j; k++) hi = Math.max(hi, H(k)); // 17/12 12:27: đỉnh tính từ cây tạo đáy
+              S.fibs.push({ bot: S.bot, botI: S.botI, top: hi, topI: j, sw: false, touch: false });
+              S.ph = "fib";
+            }
+          } else if (S.ph === "fib") {
+            const F = S.fibs[S.fibs.length - 1], lv = (r) => F.top - r * (F.top - F.bot);
+            if (Lo(j) <= lv(0.618)) { F.touch = true; S.nx = null; }
+            if (!F.sw && (S.vt /* 18/12 10:25: biến thể — đặt E2–E4 ngay cây sau khi có Fibo, chạm OTE là khớp */ || (Lo(j) < lv(0.618) && C(j) > lv(0.618)))) { F.sw = true; F.swI = j; for (const [tag, r] of [["E2", 0.618], ["E3", 0.705], ["E4", 0.79]]) place(S, j, tag, lv(r)); }
+            // 24/12 18:24 (người dùng): nhịp mới CHỈ khi giá chưa chạm 0.618, đã có nến tạo đáy với đáy hồi cao hơn, rồi ĐÓNG CỬA vượt mức 0 của nhịp này.
+            // Chưa phá mức 0 thì giữ nguyên Fibo, tiếp tục chờ OTE. Mức 0 của nhịp mới chốt khi có nến tạo đỉnh (quay lại pha "top").
+            if (!F.touch) {
+              if (bf(j)) F.bf = true;
+              if (C(j) > F.top) {
+                let lo = Infinity, li = j; for (let k = F.topI; k <= j; k++) if (Lo(k) < lo) { lo = Lo(k); li = k; }
+                if (F.bf && lo > S.bot) {
+                  for (const o of S.orders) if (o.st === "pend") { o.st = "cancel"; o.end = j; o.why = "nhịp mới"; }
+                  S.bot = lo; S.botI = li; S.tdI = li; S.legs = (S.legs || 1) + 1; S.ph = "top"; (S.legL = S.legL || []).push({ n: S.legs, p: s * lo, i: li, j });
+                }
+              } else if (H(j) > F.top) F.top = H(j); // râu vượt mức 0 mà không đóng qua → mức 0 lấy cực trị mới
+            }
+          }
+        }
+        // 3) ứng viên
+        if (cand) {
+          const K = cand;
+          if (K.ph === "wait") {
+            if (tf(j) && C(j) < Lo(j - 1) - tol && j - K.b <= 3) cand = null; /* 17/12 13:53: chỉ 3 cây sau cây break */ // nến xác nhận (lệch ≤ tol do khác sàn → chưa xác nhận) đến trước → break thành công
+            else if (bf(j)) { let lo = Infinity, li = j; for (let k = K.b; k <= j; k++) if (Lo(k) < lo) { lo = Lo(k); li = k; } K.bot = lo; K.botI = li; K.tdI = j; K.ph = "base"; }
+          }
+          if (cand && K.ph === "base") {
+            if (C(j) < K.bot) cand = null;
+            else if (C(j) > K.lv && opt.trend && ((MSE.dirC || MSE.dir || [])[j] || 0) * s !== -1) { if (opt.dbg) opt.dbg.push({ j, s, kind: K.kind, why: "trend" }); cand = null; } // 17/12 18:28: Buy cần cấu trúc giảm, Sell cần tăng
+            else if (C(j) > K.lv && opt.pdAt && (() => { const r = opt.pdAt(c[j].time); if (!r || r.top == null || r.bot == null || !(r.top > r.bot)) return false; /* 23/12: khung neo chưa có đáy/đỉnh còn hiệu lực → không tính %, khớp Pine (trước đây null bị coi là 0 → loại oan BUY ở đáy mới) */ const pos = (c[j].close - r.bot) / (r.top - r.bot); return s === 1 ? pos >= 0.5 : pos < 0.5; })()) { if (opt.dbg) opt.dbg.push({ j, s, kind: K.kind, why: "pd" }); cand = null; } // 17/12 18:12: ngược Premium/Discount khung lớn → bỏ ca
+            else if (C(j) > K.lv && opt.htDir && opt.htDir(c[j].time) !== s) { if (opt.dbg) opt.dbg.push({ j, s, kind: K.kind, why: "neo" }); cand = null; } // 23/12 V1: cấu trúc khung neo phải THUẬN chiều lệnh
+            else if (C(j) > K.lv && opt.poiHard && !opt.poiHard(c[j].time, s, Math.min(s * K.bot, s * K.lv), Math.max(s * K.bot, s * K.lv))) { if (opt.dbg) opt.dbg.push({ j, s, kind: K.kind, why: "poi" }); cand = null; } // 23/12: lọc POI khung neo (loại hẳn, khớp Pine)
+            else if (C(j) > K.lv) {
+              // ĐÁNH DẤU FB
+              if (cur && cur.ph !== "dead") { cur.ph = "dead"; cur.why = "có FB mới"; cur.endI = j; closeOrders(cur, j, "FB mới"); }
+              cur = { side: s, tmp: !!K.tmp, kind: K.kind, b: K.b, lv: K.lv, bot: K.bot, bot0: K.bot, botI: K.botI, tdI: K.tdI, mark: j, from: K.b, ph: "top", fibs: [], orders: [], live: true };
+              const bc = Math.min(C(K.botI), O(K.botI)); place(cur, j, "E1", (Lo(K.botI) + bc) / 2); /* 17/12 18:20: E1 = 50% râu */
+              // 18/12 (người dùng, lọc M1/M5 nhiễu): POI khung cao hơn — ĐIỀU KIỆN 1 TỐI THIỂU (khung cao hơn đã tạo đáy/đỉnh tại vùng, còn hiệu lực).
+              // opt.poiAt(t) do nơi gọi truyền vào (SMC.poiLookup); KHÔNG loại setup, chỉ gắn cờ để so sánh thống kê trước (xem mục E, tài liệu dự án).
+              if (opt.poiAt) { const pz = opt.poiAt(c[j].time), rb = s * cur.bot, rl = s * K.lv; cur.poiOk = poiActive(Math.min(rb, rl), Math.max(rb, rl), s, pz); cur.poiTag = cur.poiOk ? null : "ngoài POI"; }
+              out.push(cur); cand = null; vc = null; // FB chuẩn đã đánh dấu → không xét biến thể của cùng cú phá
+            } else if (j > K.tdI && tf(j)) cand = null; // nến tạo đỉnh mà chưa đóng lại trong mức
+          }
+        }
+        // 3b) 18/12 10:25 (người dùng): FB BIẾN THỂ INTERNAL — sau cú phá Major/Minor/Sweep (có hay không có nến xác nhận),
+        //     giá tạo đáy B1 → hồi lên đỉnh P1 (có nến tạo đáy rồi nến tạo đỉnh) → đáy B2 cao hơn B1 → ĐÓNG CỬA vượt P1 (internal = cấu trúc đảo).
+        //     Nhãn tại đáy nhịp 2 (B2). E1 = 50% râu nến B2; Fibo 1 = B2, 0 = đỉnh khi có nến tạo đỉnh; E2–E4 chạm OTE là khớp; SL = B2 − 2.
+        //     Không lọc chiều cấu trúc; vẫn lọc Premium/Discount khung lớn (theo giá đóng cửa nến B2).
+        if (vc && j > vc.b) {
+          if (Lo(j) < vc.b1) { vc.b1 = Lo(j); vc.b1I = j; vc.p1 = null; vc.seenBf = false; }
+          else if (vc.p1 == null) { if (bf(j)) vc.seenBf = true; else if (vc.seenBf && tf(j)) { let hi = -Infinity, hiI = j; for (let k = vc.b1I; k <= j; k++) if (H(k) > hi) { hi = H(k); hiI = k; } vc.p1 = hi; vc.p1I = hiI; } }
+          else if (C(j) > vc.p1) {
+            let lo = Infinity, li = j; for (let k = vc.p1I; k <= j; k++) if (Lo(k) < lo) { lo = Lo(k); li = k; }
+            const pdBad = opt.pdAt && (() => { const r = opt.pdAt(c[li].time); if (!r || r.top == null || r.bot == null || !(r.top > r.bot)) return false; /* 23/12: khung neo chưa có đáy/đỉnh còn hiệu lực → không tính %, khớp Pine (trước đây null bị coi là 0 → loại oan BUY ở đáy mới) */ const pos = (s * C(li) - r.bot) / (r.top - r.bot); return s === 1 ? pos >= 0.5 : pos < 0.5; })();
+            const poiBad = opt.poiHard && !opt.poiHard(c[j].time, s, Math.min(s * lo, s * vc.p1), Math.max(s * lo, s * vc.p1));
+            if (opt.dbg && lo > vc.b1) opt.dbg.push({ j, s, kind: "Internal", why: pdBad ? "pd" : poiBad ? "poi" : "ok" });
+            if (lo > vc.b1 && !pdBad && !poiBad) {
+              if (cur && cur.ph !== "dead") { cur.ph = "dead"; cur.why = "có FB mới"; cur.endI = j; closeOrders(cur, j, "FB mới"); }
+              cur = { side: s, kind: "Biến thể (" + vc.kind + ")", vt: true, b: vc.b, lv: vc.p1, bot: lo, bot0: lo, botI: li, tdI: li, mark: j, from: vc.b, ph: "top", fibs: [], orders: [], live: true, b1: vc.b1, b1I: vc.b1I, p1I: vc.p1I };
+              const bc = Math.min(C(li), O(li)); place(cur, j, "E1", (Lo(li) + bc) / 2);
+              if (opt.poiAt) { const pz = opt.poiAt(c[j].time), rb = s * lo, rl = s * vc.p1; cur.poiOk = poiActive(Math.min(rb, rl), Math.max(rb, rl), s, pz); cur.poiTag = cur.poiOk ? null : "ngoài POI"; }
+              out.push(cur); cand = null;
+            }
+            vc = null;
+          }
+        }
+        // 23/12 V1: nhãn HIỆN MUỘN — setup còn sống, chờ nến tạo gần nhất ĐÃ ĐÓNG của khung neo cùng chiều (opt.form(t) = anchorFormAt)
+        if (opt.form && cur && cur.ph !== "dead" && cur.act == null && opt.form(c[j].time, s, s * cur.bot0) === s && (!opt.poiAct || opt.poiAct(c[j].time, s, Math.min(s * cur.bot0, s * cur.lv), Math.max(s * cur.bot0, s * cur.lv)))) cur.act = j;
+        // 4) kích hoạt mới (sau khi xử lý cây này, để cây phá không tự là nến tạo đáy của chính nó)
+        let evs = (evAt.get(j) || []).filter((e) => e.dir === -s);
+        if (!evs.length && opt.tempBrk) evs = opt.tempBrk.filter((e) => e.i === j && e.dir === -s); // 24/12: phá đáy/đỉnh TẠM đã hồi ≥ 50%
+        // 24/12 18:24: FB cùng chiều còn sống, chưa hồi tới OTE, đáy gốc chưa bị vượt → phá đáy TẠM không mở FB mới (opt.keepBase = false để tắt)
+        if (opt.keepBase !== false && evs.length && evs[evs.length - 1].tmp && cur && cur.ph !== "dead" && Lo(j) > cur.bot0 && !(cur.ph === "fib" && cur.fibs[cur.fibs.length - 1].touch)) evs = [];
+        const swAll = L && L.sw[j] ? (s === 1 ? L.sw[j].bull : L.sw[j].bear) : null;
+        // 17/12 12:50: mọi loại quét ($, EQ, TL). 13:47: TL phải nối 2 đáy (đỉnh) có nến tạo đỉnh (đáy) xen giữa (giá thật)
+        let sw = swAll;
+        if (sw && sw.some((t) => /trendline/.test(t))) {
+          const tl = s === 1 ? L.sw[j].bullTl : L.sw[j].bearTl;
+          let ok = false;
+          if (tl) for (let k = tl.a.i + 1; k <= tl.b.i; k++) { const tfR = c[k].close < c[k - 1].low && c[k].close < c[k].open, bfR = c[k].close > c[k - 1].high && c[k].close > c[k].open; if (s === 1 ? tfR : bfR) { ok = true; break; } }
+          if (!ok) { sw = sw.filter((t) => !/trendline/.test(t)); if (!sw.length) sw = null; }
+        }
+        // 23/12 (đối chiếu chart): quét $ đỉnh/đáy MINOR (✕$ của mainStruct) cũng kích hoạt — luật 17/12 12:50, Pine đã có, JS trước đây thiếu
+        if (mnSw.has(j + "|" + s) && !(sw && sw.some((t) => /gần nhất/.test(t)))) sw = [...(sw || []), "minor"];
+        if (evs.length) cand = { tmp: !!evs[evs.length - 1].tmp, kind: evs[evs.length - 1].kind, b: j, lv: s * evs[evs.length - 1].p, ph: "wait" };
+        else if (sw && !(cand && !cand.tmp && !/^Sweep/.test(cand.kind))) cand = { kind: "Sweep " + sw.map((t) => (/bằng nhau/.test(t) ? (s === 1 ? "EQL" : "EQH") : /trendline/.test(t) ? "TL" : "$")).join("+"), b: j, lv: C(j), ph: "wait" };
+        if ((evs.length || sw) && !opt.noInternal) vc = { kind: evs.length ? evs[evs.length - 1].kind : "Sweep", b: j, b1: Lo(j), b1I: j, p1: null, seenBf: false };
+        // 5) danh sách đỉnh (hệ lật) khung đang xem cho TP2 (mốc đã bị phá bởi cây j bị bỏ ở đầu vòng lặp, xem ghi chú 18/12 phía trên)
+        // 17/12 19:58 (đặc tả gốc): TP2 = đỉnh/đáy M15 — opt.tp2Tops [{p,t,side}] khi chart không phải M15 (chart ≥ H4: khung chart)
+        if (t2l) { while (t2k < t2l.length && t2l[t2k].t <= c[j].time) { const x = t2l[t2k++]; if (x.side === s) tops.push({ p: s * x.p, i: -1 }); } }
+        else if (s === 1) { if (m.nTop) tops.push({ p: m.oTop, i: m.oTopI }); if (m.fm === -1 && m.tTop != null) tops.push({ p: m.tTop, i: m.tTopI }); }
+        else { if (m.nBot) tops.push({ p: -m.oBot, i: m.oBotI }); if (m.fm === 1 && m.tBot != null) tops.push({ p: -m.tBot, i: m.tBotI }); }
+        while (tops.length > 20) tops.shift();
+      });
+      // trả giá thật
+      fin.push(() => { for (const S of out) if (S.side === s && !S.real) {
+        S.real = true; S.dir = s === 1 ? "BUY" : "SELL"; S.lvR = R(S.lv); S.botR = R(S.bot);
+        S.fibs = S.fibs.map((F) => ({ ...F, bot: R(F.bot), top: R(F.top) })); S.nx = null;
+        S.orders = S.orders.map((o) => ({ ...o, e: R(o.e), sl: R(o.sl), tp1: R(o.tp1), tp2: R(o.tp2), tp3: R(o.tp3), r: o.r }));
+      } });
+    }
+    for (let j = 1; j < c.length; j++) {
+      steps.forEach((f) => f(j));
+      for (const s of [1, -1]) { // FB chiều s vừa HIỆN NHÃN ở cây j → FB ngược chiều đã hiện trước đó hết ưu tiên, huỷ lệnh chờ (lệnh đã khớp vẫn theo tiếp)
+        const N = cu[s].get(), K = cu[-s].get(), aN = N && (opt.form ? N.act : N.mark), aK = K && (opt.form ? K.act : K.mark);
+        if (N && aN === j && K && K.ph !== "dead" && aK != null && aK < j) cu[-s].kill(j);
+      }
+    }
+    fin.forEach((f) => f());
+    out.sort((a, b) => a.mark - b.mark);
+    return out;
+  }
+
+  // ───── 18/12 (người dùng, CHƯA kiểm chứng): BREAK — chiến lược thuận chiều, tách khỏi FB ─────
+  // Ngược FB (FB = KHÔNG có nến xác nhận = đảo chiều): Break = CÓ nến xác nhận (A.2) trong 3 cây sau cú phá Major/Minor
+  // (nến tạo cùng loại tiếp theo: Buy cần nến tạo đỉnh "giảm" KHÔNG xuất hiện mà là nến tạo đỉnh "tăng" — viết đối xứng bằng hệ lật s
+  // giống fbSetups, nhưng dir của sự kiện = CÙNG chiều s (không phải ngược như FB), và điều kiện xác nhận là bf(j) thay vì tf(j)).
+  // Sau xác nhận: track ĐỈNH cao nhất (từ cây phá tới cây tạo đỉnh) trước, rồi chờ nến tạo đáy (pullback) để lấy ĐÁY — ngược thứ tự FB.
+  // Ví dụ chốt 18/12 (BUY): phá Major lên 100 (xác nhận) → giá chạy tiếp lên 105 (đỉnh, nến tạo đỉnh) → pullback nến tạo đáy tại 102 (đáy).
+  // Fibo: 1 = đáy (102), 0 = đỉnh (105). E1 = 50% râu nến tạo đáy (102). E2–E4 tại 0.618/0.705/0.79 (như FB, có luật 3 nến).
+  // SL = đáy − slFb (giống FB, "SL dưới 102"). TP1 = 3R; TP2/TP3 giống FB (đỉnh khung đang xem / khung lớn gần nhất). Vào lệnh THUẬN chiều đã break.
+  // Vô hiệu trước khi đóng Fibo: đóng cửa dưới mức phá ban đầu (breakout thất bại) → bỏ ứng viên. Sau khi đóng Fibo: đóng dưới đáy (Fibo 1)
+  // → vô hiệu + ẩn (như FB); đóng vượt đỉnh (Fibo 0) → coi như đã chạy xong, giữ nhãn vĩnh viễn (như FB).
+  // Đã kiểm thử bằng Node (18/12): ví dụ số cụ thể cho ra đúng top=105/bot=102/SL=100 (buffer 2); 0 vi phạm hướng SL/TP1 trên dữ liệu ngẫu nhiên xu hướng.
+  function breakSetups(c, ms, MSE, opt = {}) {
+    const buf = opt.slFb ?? 2, htf = opt.htfTops || null;
+    const evAt = new Map();
+    for (const e of MSE) if (["Major", "Minor"].includes(e.kind)) { if (!evAt.has(e.i)) evAt.set(e.i, []); evAt.get(e.i).push(e); }
+    const out = [];
+    for (const s of [1, -1]) {
+      const O = (i) => (s === 1 ? c[i].open : -c[i].open), H = (i) => (s === 1 ? c[i].high : -c[i].low), Lo = (i) => (s === 1 ? c[i].low : -c[i].high), C = (i) => (s === 1 ? c[i].close : -c[i].close);
+      const bf = (i) => C(i) > H(i - 1) && C(i) > O(i), tf = (i) => C(i) < Lo(i - 1) && C(i) < O(i);
+      const R = (x) => (x == null ? null : s * x);
+      const tops = []; // đỉnh (hệ lật) khung đang xem còn hiệu lực, cho TP2 — giống fbSetups
+      let cand = null, cur = null;
+      const closeOrders = (S, j, why) => { for (const o of S.orders) if (o.st === "wait" || o.st === "pend") { o.st = "cancel"; o.end = j; o.why = why; } };
+      const place = (S, j, tag, e) => {
+        const sl = S.bot - buf, r = e - sl; if (!(r > 0)) return;
+        let tp2 = null; for (const t of tops) if (t.p > e && (tp2 == null || t.p < tp2)) tp2 = t.p;
+        let tp3 = null; if (htf) for (const t of htf) if (t.side === s && t.t <= c[j].time && s * t.p > e && (tp3 == null || s * t.p < tp3)) tp3 = s * t.p;
+        S.orders.push({ tag, i: j, e, sl, r, tp1: e + 3 * r, tp2, tp3, st: "pend", from: tag === "E1" ? j + 1 : Math.max(j + 1, S.mark + 3), mx: -Infinity, hit2: false, hit3: false });
+      };
+      for (let j = 1; j < c.length; j++) {
+        // 18/12: gỡ mốc TP2 đã bị chính cây j đóng cửa phá TRƯỚC khi đặt lệnh (cùng sửa như lỗi TP2 của FB)
+        for (let k = tops.length - 1; k >= 0; k--) if (C(j) > tops[k].p) tops.splice(k, 1);
+        const m = ms[j] || {};
+        // 1) cập nhật lệnh của setup hiện tại + mọi setup cũ còn lệnh mở
+        for (const S of out) if (S.side === s && S.live) {
+          for (const o of S.orders) {
+            if (j < o.from) continue;
+            if (o.st === "pend" && Lo(j) <= o.e) { o.st = "open"; o.fill = j; }
+            if (o.st === "open") {
+              if (Lo(j) <= o.sl) { o.st = "sl"; o.end = j; }
+              else if (j > o.fill && H(j) >= o.tp1) { o.st = "tp"; o.end = j; }
+              else if (j === o.fill && C(j) >= o.tp1) { o.st = "tp"; o.end = j; }
+              o.mx = Math.max(o.mx, H(j));
+            }
+            if (o.fill != null && (o.st === "open" || o.st === "tp") && o.sl2 == null) {
+              if (o.tp2 != null && H(j) >= o.tp2 && !(Lo(j) <= o.sl)) o.hit2 = true;
+              if (o.tp3 != null && H(j) >= o.tp3 && !(Lo(j) <= o.sl)) o.hit3 = true;
+            }
+            if (o.fill != null && Lo(j) <= o.sl) o.sl2 = j;
+          }
+          if (!S.orders.some((o) => o.st === "pend" || o.st === "open" || (o.fill != null && o.sl2 == null && o.st === "tp")) && S.ph === "dead") S.live = false;
+        }
+        // 0) setup đã đánh dấu bị đóng cửa phá lại dưới đáy (Fibo 1) → vô hiệu + ẩn; đóng vượt Fibo 0 → giữ nhãn vĩnh viễn (như FB)
+        for (const S of out) if (S.side === s && S.hideI == null && !S.fixed && j > S.mark) {
+          const F = S.fibs.length ? S.fibs[S.fibs.length - 1] : null;
+          if (F && C(j) > F.top) S.fixed = j; else if (C(j) < S.bot0) S.hideI = j;
+        }
+        // 2) ứng viên đang chờ (chưa đánh dấu): confirm → chờ nến tạo đỉnh (đỉnh Fibo) → chờ nến tạo đáy (đáy Fibo, đánh dấu)
+        if (cand && (cand.ph === "top" || cand.ph === "bot")) {
+          const K = cand;
+          if (C(j) < K.lv0) cand = null; // đóng cửa dưới mức phá ban đầu → breakout thất bại, bỏ ứng viên
+          else if (K.ph === "top") {
+            if (tf(j)) { // nến tạo đỉnh đầu tiên sau xác nhận → chốt đỉnh Fibo (cao nhất từ cây phá tới đây), chờ đáy
+              let hi = -Infinity, hiI = j; for (let k = K.b; k <= j; k++) if (H(k) > hi) { hi = H(k); hiI = k; }
+              K.top = hi; K.topI = hiI; K.ph = "bot";
+            }
+          } else if (K.ph === "bot") {
+            if (bf(j)) { // nến tạo đáy (pullback) → chốt đáy Fibo, ĐÁNH DẤU Break
+              let lo = Infinity, li = j; for (let k = K.topI; k <= j; k++) if (Lo(k) < lo) { lo = Lo(k); li = k; }
+              if (cur && cur.ph !== "dead") { cur.ph = "dead"; cur.why = "có Break mới"; cur.endI = j; closeOrders(cur, j, "Break mới"); }
+              cur = { side: s, kind: K.kind, b: K.b, lv0: K.lv0, top: K.top, topI: K.topI, bot: lo, botI: li, bot0: lo, mark: j, fibs: [{ bot: lo, botI: li, top: K.top, topI: K.topI, sw: false, touch: false }], orders: [], live: true, ph: "fib" };
+              const bc = Math.min(C(li), O(li)); place(cur, j, "E1", (Lo(li) + bc) / 2);
+              out.push(cur); cand = null;
+            }
+          }
+        }
+        // 3) chờ nến xác nhận trong 3 cây sau cú phá (ứng viên vừa kích hoạt ở bước 4 của cây trước)
+        if (cand && cand.ph === "confirm") {
+          const K = cand;
+          if (bf(j) && j - K.b <= 3) K.ph = "top"; // xác nhận trong 3 cây → chờ nến tạo đỉnh
+          else if (j - K.b > 3) cand = null; // quá 3 cây không xác nhận → không phải Break
+        }
+        // 3b) lệnh Fibo (E2–E4) khi setup đang ở pha "fib"
+        if (cur && cur.ph === "fib") {
+          const S = cur, F = S.fibs[S.fibs.length - 1], lv = (r) => F.top - r * (F.top - F.bot);
+          if (Lo(j) <= lv(0.618)) { F.touch = true; }
+          if (!F.sw && Lo(j) < lv(0.618) && C(j) > lv(0.618)) { F.sw = true; F.swI = j; for (const [tag, r] of [["E2", 0.618], ["E3", 0.705], ["E4", 0.79]]) place(S, j, tag, lv(r)); }
+        }
+        // 4) kích hoạt ứng viên mới (cú phá Major/Minor CÙNG chiều s — ngược evAt filter của FB; GHI ĐÈ ứng viên cũ chưa đánh dấu,
+        // KHÔNG huỷ setup cur đã đánh dấu ở đây — việc đó chỉ xảy ra đúng lúc có setup MỚI được đánh dấu, xem bước 2)
+        const evs = (evAt.get(j) || []).filter((e) => e.dir === s);
+        if (evs.length) cand = { kind: evs[evs.length - 1].kind, b: j, lv0: s * evs[evs.length - 1].p, ph: "confirm" };
+        // 5) đỉnh (hệ lật) khung đang xem cho TP2 — giống fbSetups
+        if (s === 1) { if (m.nTop) tops.push({ p: m.oTop, i: m.oTopI }); if (m.fm === -1 && m.tTop != null) tops.push({ p: m.tTop, i: m.tTopI }); }
+        else { if (m.nBot) tops.push({ p: -m.oBot, i: m.oBotI }); if (m.fm === 1 && m.tBot != null) tops.push({ p: -m.tBot, i: m.tBotI }); }
+        while (tops.length > 20) tops.shift();
+      }
+      for (const S of out) if (S.side === s && !S.real) {
+        S.real = true; S.dir = s === 1 ? "BUY" : "SELL"; S.lvR = R(S.lv0); S.topR = R(S.top); S.botR = R(S.bot);
+        S.fibs = S.fibs.map((F) => ({ ...F, bot: R(F.bot), top: R(F.top) }));
+        S.orders = S.orders.map((o) => ({ ...o, e: R(o.e), sl: R(o.sl), tp1: R(o.tp1), tp2: R(o.tp2), tp3: R(o.tp3), r: o.r }));
+      }
+    }
+    out.sort((a, b) => a.mark - b.mark);
+    return out;
+  }
+
+  // ───── 18/12 (người dùng, CHƯA kiểm chứng): FB BIẾN THỂ "Sweep vào sớm theo khung nhỏ" — tách khỏi fbSetups ─────
+  // Mục B của bàn giao 16/12 + chốt lại 18/12: thay vì chờ chính khung đang xem (M5/M15/H4) tự tạo đáy/tạo đỉnh (chậm),
+  // dùng dữ liệu khung NHỎ HƠN (ltf — M5 dùng M1, M15 dùng M5, H4 dùng H1, do nơi gọi hàm truyền vào theo đúng khung chart)
+  // để bắt nến tạo đáy/tạo đỉnh SỚM HƠN, ngay khi cây quét thanh khoản (Sweep, mọi loại $/EQ/TL) của khung đang xem vừa ĐÓNG xong.
+  // Y hệt cơ chế biến thể Internal trong fbSetups (bước 3b): b1 = đáy đang chạy (hạ dần theo mỗi cây ltf mới thấp hơn — trả lời câu 2d:
+  // đáy M1 thấp hơn thì CẬP NHẬT b1 xuống mốc mới, không kéo lại Fibo vì CHƯA có Fibo lúc đó), rồi nến tạo đáy (bf) → nến tạo đỉnh (tf)
+  // chốt p1 (đỉnh), rồi ĐÓNG CỬA vượt p1 mới đánh dấu — đáy nhịp 2 = Fibo 1, p1 = Fibo 0. KHÔNG áp luật 3 nến, KHÔNG cần râu thủng 0.618
+  // đóng lại trên mới khớp — E2–E4 đặt ngay khi có Fibo (giống Internal). SL/TP dùng chung công thức FB (buf=slFb, TP2/TP3/3R).
+  // Câu 2c (M1 chưa về OTE thì có kéo Fibo M5 không) CHƯA xác nhận — hàm này KHÔNG có cơ chế fallback sang Fibo khung đang xem,
+  // Fibo ltf cứ chạy tới khi bị vô hiệu (đóng dưới đáy) hoặc chạy xong (đóng vượt đỉnh), giống mọi Fibo khác trong hệ.
+  function sweepEarly(c, ltf, L, opt = {}) {
+    const buf = opt.slFb ?? 2, htf = opt.htfTops || null;
+    const mainIdxOf = (t) => { let lo = 0, hi = c.length - 1, ans = 0; while (lo <= hi) { const mid = (lo + hi) >> 1; if (c[mid].time <= t) { ans = mid; lo = mid + 1; } else hi = mid - 1; } return ans; };
+    const out = [];
+    for (const s of [1, -1]) {
+      const O = (i) => (s === 1 ? ltf[i].open : -ltf[i].open), H = (i) => (s === 1 ? ltf[i].high : -ltf[i].low), Lo = (i) => (s === 1 ? ltf[i].low : -ltf[i].high), C = (i) => (s === 1 ? ltf[i].close : -ltf[i].close);
+      const bf = (i) => C(i) > H(i - 1) && C(i) > O(i), tf = (i) => C(i) < Lo(i - 1) && C(i) < O(i);
+      // 18/12 (câu 2c, người dùng CHỐT): nến tạo đỉnh/tạo đáy của KHUNG ĐANG XEM (c[]) — dùng làm fallback khi Fibo ltf chạy hết mà chưa khớp lệnh nào
+      const Om = (i) => (s === 1 ? c[i].open : -c[i].open), Hm = (i) => (s === 1 ? c[i].high : -c[i].low), Lom = (i) => (s === 1 ? c[i].low : -c[i].high), Cm = (i) => (s === 1 ? c[i].close : -c[i].close);
+      const bfm = (i) => Cm(i) > Hm(i - 1) && Cm(i) > Om(i), tfm = (i) => Cm(i) < Lom(i - 1) && Cm(i) < Om(i);
+      const R = (x) => (x == null ? null : s * x);
+      const tops = [];
+      const t2l = opt.tp2Tops ? [...opt.tp2Tops].sort((x, y) => x.t - y.t) : null; let t2k = 0;
+      let cur = null, vc = null, vcM = null, mj = 0, lastSwMj = -1;
+      const closeOrders = (S, j, why) => { for (const o of S.orders) if (o.st === "wait" || o.st === "pend") { o.st = "cancel"; o.end = j; o.why = why; } };
+      const place = (S, j, tag, e) => {
+        const sl = S.bot - buf, r = e - sl; if (!(r > 0)) return;
+        let tp2 = null; for (const t of tops) if (t.p > e && (tp2 == null || t.p < tp2)) tp2 = t.p;
+        let tp3 = null; if (htf) for (const t of htf) if (t.side === s && t.t <= ltf[j].time && s * t.p > e && (tp3 == null || s * t.p < tp3)) tp3 = s * t.p;
+        S.orders.push({ tag, i: j, e, sl, r, tp1: e + 3 * r, tp2, tp3, st: "pend", from: j + 1, mx: -Infinity, hit2: false, hit3: false });
+      };
+      for (let j = 1; j < ltf.length; j++) {
+        for (let k = tops.length - 1; k >= 0; k--) if (C(j) > tops[k].p) tops.splice(k, 1);
+        while (mj < c.length - 1 && c[mj + 1].time <= ltf[j].time) mj++;
+        const closedMj = mj - 1; // cây khung đang xem gần nhất ĐÃ ĐÓNG (nhân quả, dùng chung cho bước 4 và 2b)
+        // 1) cập nhật lệnh (giống fbSetups, trên dữ liệu ltf)
+        for (const S of out) if (S.side === s && S.live) {
+          for (const o of S.orders) {
+            if (j < o.from) continue;
+            if (o.st === "pend" && Lo(j) <= o.e) { o.st = "open"; o.fill = j; }
+            if (o.st === "open") {
+              if (Lo(j) <= o.sl) { o.st = "sl"; o.end = j; }
+              else if (j > o.fill && H(j) >= o.tp1) { o.st = "tp"; o.end = j; }
+              else if (j === o.fill && C(j) >= o.tp1) { o.st = "tp"; o.end = j; }
+              o.mx = Math.max(o.mx, H(j));
+            }
+            if (o.fill != null && (o.st === "open" || o.st === "tp") && o.sl2 == null) {
+              if (o.tp2 != null && H(j) >= o.tp2 && !(Lo(j) <= o.sl)) o.hit2 = true;
+              if (o.tp3 != null && H(j) >= o.tp3 && !(Lo(j) <= o.sl)) o.hit3 = true;
+            }
+            if (o.fill != null && Lo(j) <= o.sl) o.sl2 = j;
+          }
+          if (!S.orders.some((o) => o.st === "pend" || o.st === "open" || (o.fill != null && o.sl2 == null && o.st === "tp")) && S.ph === "dead") S.live = false;
+        }
+        // 0) đã đánh dấu bị đóng cửa phá lại dưới đáy → vô hiệu + ẩn; đóng vượt Fibo 0 → giữ nhãn vĩnh viễn
+        for (const S of out) if (S.side === s && S.hideI == null && !S.fixed && j > S.mark) {
+          const F = S.fibs.length ? S.fibs[S.fibs.length - 1] : null;
+          if (F && C(j) > F.top) {
+            S.fixed = j;
+            // 18/12 (câu 2c): chạy xong mà CHƯA khớp lệnh nào (không chạm OTE) → mở fallback tính lại Fibo theo khung đang xem
+            if (!S.mainFallback && !S.orders.some((o) => o.fill != null) && vcM == null && closedMj >= 1) {
+              vcM = { b1: Lom(closedMj), b1I: closedMj, p1: null, seenBf: false, lastK: closedMj };
+            }
+          } else if (C(j) < S.bot0) S.hideI = j;
+        }
+        // 2) setup đang theo dõi
+        if (cur && cur.ph !== "dead") {
+          const S = cur;
+          if (C(j) < S.bot) { S.ph = "dead"; S.why = "đóng dưới đáy"; S.endI = j; closeOrders(S, j, "vô hiệu"); }
+          else if (S.ph === "fib") {
+            const F = S.fibs[S.fibs.length - 1];
+            if (!F.sw) { const lv = (r) => F.top - r * (F.top - F.bot); F.sw = true; F.swI = j; for (const [tag, r] of [["E2", 0.618], ["E3", 0.705], ["E4", 0.79]]) place(S, j, tag, lv(r)); }
+          }
+        }
+        // 2b) 18/12 (câu 2c): bước fallback — tìm nến tạo đáy/tạo đỉnh của KHUNG ĐANG XEM (b1 hạ dần → bfm → tfm chốt p1 → đóng vượt p1 → đánh dấu),
+        // y hệt cơ chế bước 3 nhưng chạy trên c[] (khung chính) thay vì ltf[], chỉ bước tới khi có cây khung chính MỚI đóng xong (nhân quả).
+        while (vcM && vcM.lastK < closedMj) {
+          const k = vcM.lastK + 1;
+          if (Lom(k) < vcM.b1) { vcM.b1 = Lom(k); vcM.b1I = k; vcM.p1 = null; vcM.seenBf = false; }
+          else if (vcM.p1 == null) {
+            if (bfm(k)) vcM.seenBf = true;
+            else if (vcM.seenBf && tfm(k)) { let hi = -Infinity, hiI = k; for (let q = vcM.b1I; q <= k; q++) if (Hm(q) > hi) { hi = Hm(q); hiI = q; } vcM.p1 = hi; vcM.p1I = hiI; }
+          } else if (Cm(k) > vcM.p1) {
+            let lo = Infinity, li = k; for (let q = vcM.p1I; q <= k; q++) if (Lom(q) < lo) { lo = Lom(q); li = q; }
+            if (lo > vcM.b1) {
+              if (cur && cur.ph !== "dead") { cur.ph = "dead"; cur.why = "có fallback khung chính mới"; cur.endI = j; closeOrders(cur, j, "fallback khung chính"); }
+              cur = { side: s, kind: "Sweep sớm (fallback khung chính)", mainFallback: true, b: vcM.b1I, bot: lo, bot0: lo, botI: li, mark: li, mi: j, ph: "fib", fibs: [{ bot: lo, botI: li, top: vcM.p1, topI: vcM.p1I, sw: false, touch: false }], orders: [], live: true };
+              const bc = Math.min(Cm(li), Om(li)); place(cur, j, "E1", (Lom(li) + bc) / 2);
+              out.push(cur);
+            }
+            vcM = null;
+          }
+          if (vcM) vcM.lastK = k;
+        }
+        // 3) ứng viên biến thể (quét sớm): b1 đáy đang chạy (hạ dần) → bf rồi tf chốt đỉnh p1 → đóng vượt p1 → đánh dấu
+        if (vc && j > vc.b) {
+          if (Lo(j) < vc.b1) { vc.b1 = Lo(j); vc.b1I = j; vc.p1 = null; vc.seenBf = false; }
+          else if (vc.p1 == null) { if (bf(j)) vc.seenBf = true; else if (vc.seenBf && tf(j)) { let hi = -Infinity, hiI = j; for (let k = vc.b1I; k <= j; k++) if (H(k) > hi) { hi = H(k); hiI = k; } vc.p1 = hi; vc.p1I = hiI; } }
+          else if (C(j) > vc.p1) {
+            let lo = Infinity, li = j; for (let k = vc.p1I; k <= j; k++) if (Lo(k) < lo) { lo = Lo(k); li = k; }
+            const pdBad = opt.pdAt && (() => { const r = opt.pdAt(ltf[li].time); if (!r || !(r.top > r.bot)) return false; const pos = (s * C(li) - r.bot) / (r.top - r.bot); return s === 1 ? pos >= 0.5 : pos < 0.5; })();
+            if (lo > vc.b1 && !pdBad) {
+              if (cur && cur.ph !== "dead") { cur.ph = "dead"; cur.why = "có Sweep sớm mới"; cur.endI = j; closeOrders(cur, j, "Sweep sớm mới"); }
+              cur = { side: s, kind: "Sweep sớm (" + vc.kind + ")", vt: true, b: vc.b, bot: lo, bot0: lo, botI: li, mark: mainIdxOf(ltf[j].time), mi: j, ph: "fib", fibs: [{ bot: lo, botI: li, top: vc.p1, topI: vc.p1I, sw: false, touch: false }], orders: [], live: true };
+              const bc = Math.min(C(li), O(li)); place(cur, j, "E1", (Lo(li) + bc) / 2);
+              out.push(cur); vc = null;
+            } else if (pdBad) vc = null;
+          }
+        }
+        // 4) kích hoạt ứng viên mới: đúng lúc cây khung đang xem có Sweep VỪA ĐÓNG xong (mj-1 đã chốt, nhân quả: chỉ biết L.sw khi cây đã đóng)
+        if (closedMj > lastSwMj) {
+          for (let k = lastSwMj + 1; k <= closedMj; k++) {
+            const swAll = L && L.sw[k] ? (s === 1 ? L.sw[k].bull : L.sw[k].bear) : null;
+            if (swAll) vc = { kind: swAll.map((t) => (/bằng nhau/.test(t) ? (s === 1 ? "EQL" : "EQH") : /trendline/.test(t) ? "TL" : "$")).join("+"), b: j, b1: Lo(j), b1I: j, p1: null, seenBf: false };
+          }
+          lastSwMj = closedMj;
+        }
+        // 5) đỉnh/đáy KHUNG ĐANG XEM (không phải ltf) cho TP2 — bắt buộc truyền opt.tp2Tops: [{p,t,side}] đã lọc mốc còn hiệu lực
+        // (cùng định dạng t2l của fbSetups; hàm này không tự tính cấu trúc của khung đang xem nên không có fallback như fbSetups)
+        if (t2l) while (t2k < t2l.length && t2l[t2k].t <= ltf[j].time) { const x = t2l[t2k++]; if (x.side === s) tops.push({ p: s * x.p, i: -1 }); }
+        while (tops.length > 20) tops.shift();
+      }
+      for (const S of out) if (S.side === s && !S.real) {
+        S.real = true; S.dir = s === 1 ? "BUY" : "SELL"; S.botR = R(S.bot);
+        S.fibs = S.fibs.map((F) => ({ ...F, bot: R(F.bot), top: R(F.top) }));
+        S.orders = S.orders.map((o) => ({ ...o, e: R(o.e), sl: R(o.sl), tp1: R(o.tp1), tp2: R(o.tp2), tp3: R(o.tp3), r: o.r }));
+      }
+    }
+    out.sort((a, b) => a.mark - b.mark);
+    return out;
+  }
+
+  // ───── 16/12 (người dùng, CHƯA kiểm chứng): Risk Entry sau quét thanh khoản, khung M15 hoặc H4 ─────
+  // Cây quét (râu vượt mức, đóng cửa quay lại) của bất kỳ loại nào trong 4 loại, THUẬN chiều cấu trúc chính (dir của mainStruct):
+  // quét đỉnh khi đang giảm → SELL Limit, quét đáy khi đang tăng → BUY Limit, ở 50% râu cây quét. SL râu ± slBuf, TP1 = thanh khoản
+  // đối diện gần nhất (< 1R bỏ, > 3R kẹp 3R) — như KB1. Hết hạn sau 6 nến H4 (24 giờ) nếu chưa khớp; TP chạm trước khi khớp → huỷ.
+  function reEntry(c, L, dir, opt = {}) {
+    const out = [], tf = opt.tfSec;
+    if (tf !== 900 && tf !== 14400) return out;
+    const buf = opt.slBuf ?? 3, exp = Math.round((6 * 14400) / tf);
+    for (let i = 1; i < c.length; i++) {
+      const w = L.sw[i]; if (!w) continue;
+      const k = c[i], d = dir[i];
+      for (const side of ["SELL", "BUY"]) {
+        if (side === "SELL" ? !(w.bear && d === -1) : !(w.bull && d === 1)) continue;
+        const sg = side === "SELL" ? 1 : -1;
+        const entry = side === "SELL" ? k.high - (k.high - Math.max(k.open, k.close)) / 2 : k.low + (Math.min(k.open, k.close) - k.low) / 2;
+        const sl = side === "SELL" ? k.high + buf : k.low - buf, risk = (sl - entry) * sg, cand = side === "SELL" ? w.tpBear : w.tpBull;
+        if (!(risk > 0)) continue;
+        const o = { i, side, entry, sl, risk, txt: (side === "SELL" ? w.bear : w.bull).join(" + ") };
+        const rr = cand != null && (entry - cand) * sg > 0 ? ((entry - cand) * sg) / risk : null;
+        if (rr == null || rr < 1) { o.status = "skip"; o.rr = rr; out.push(o); continue; }
+        o.rr = Math.min(3, rr); o.tp1 = rr > 3 ? entry - 3 * risk * sg : cand; o.status = "pending";
+        for (let j = i + 1; j < c.length; j++) {
+          const b = c[j], hiS = side === "SELL" ? b.high : -b.low, loS = side === "SELL" ? b.low : -b.high;
+          const E = sg * entry, S = sg * o.sl, T = sg * o.tp1;
+          if (o.status === "pending") {
+            if (j - i > exp) { o.status = "expired"; o.end = j; break; }
+            if (loS <= T && hiS < E) { o.status = "cancel"; o.end = j; break; } // TP trước khi khớp
+            if (hiS >= E) { o.status = "open"; o.fill = j; if (hiS >= S) { o.status = "sl"; o.end = j; break; } continue; }
+          } else {
+            if (hiS >= S) { o.status = "sl"; o.end = j; break; }
+            if (loS <= T) { o.status = "tp"; o.end = j; break; }
+          }
+        }
+        out.push(o);
+      }
+    }
+    return out;
   }
 
   // ───── v3 (đăng ký 06/11/2026): mức cũ và KB1 đặt ngay khi nến quét đóng. Không tham gia lệnh v1 ─────
@@ -729,7 +1224,10 @@ const SMC = (() => {
     // ĐÓNG CỬA vượt cực trị cũ (= mốc major mới) → về cấu trúc cũ: nhãn Major/Minor theo OF cũ (gốc trong cùng còn sống của cấu trúc cũ
     // → cực trị cũ), hồi = cực trị của nhịp CHoCH; KHÔNG phải CHoCH. Ca 06:15/07:15 15m 25/11: OF 3575 → đáy, hồi ≥50% → Major.
     let rh = [], oS = 0, oRh = null, oStk = null;
+    // 16/12: chiều cấu trúc chính sau khi nến i đóng (1 tăng, -1 giảm, 0 chưa có) — Risk Entry sau quét chỉ vào thuận chiều này
+    const dir = (evs.dir = new Array(c.length).fill(0));
     for (let i = 1; i < c.length; i++) {
+      dir[i - 1] = s;
       const k = c[i], m = ms[i] || {};
       if (s === 0) {
         if (!m.ev || m.oBot == null || m.oTop == null) continue;
@@ -842,9 +1340,191 @@ const SMC = (() => {
       if (H > ext) { ext = H; extI = i; pull = Infinity; pullI = null; pHi = -Infinity; pHiI = null; }
       else { pull = pc; pullI = pcI; pHi = ph; pHiI = phI; }
     }
+    if (c.length) dir[c.length - 1] = s;
+    // 23/12 14:35 (người dùng chốt): CHoCH CHƯA phải đổi cấu trúc. dirC chỉ đổi chiều khi sau CHoCH có cú phá Major/Minor CÙNG chiều mới. Khớp msC trong Pine 12-23 AJ.
+    const dc = (evs.dirC = new Array(c.length).fill(0)), hit = {};
+    evs.forEach((e) => { if (e.kind === "Major" || e.kind === "Minor") hit[e.i] = e.dir; });
+    for (let i = 0, cur = 0; i < c.length; i++) { if (!cur || (dir[i] && hit[i] === dir[i])) cur = dir[i]; dc[i] = cur; }
     return evs;
   }
 
+  // 18/12 (người dùng, lọc tín hiệu M1 fail nhiều): POI = vùng gốc nhịp (Extreme) của mỗi cú phá Major/Minor,
+  // hết hiệu lực khi giá ĐÓNG CỬA xuyên qua — xác nhận bằng 2 ảnh thật (H4 + H1, 18/12 16:55-16:57): vùng EXT H1
+  // bị đóng cửa phá thì vô hiệu hóa, vùng Extreme còn lại (không còn POI nào chắn phía trước) vẫn còn hiệu lực.
+  // CHƯA dùng Volume Profile (POC/HVN/VAH/VAL) — để sau nếu bản này chưa đủ.
+  // e.of[0] (từ mainStruct) là giá gốc nhịp đã quy về hệ trục thật; dò ngược chỉ số nến khớp low/high đó (không
+  // sửa mainStruct vì hàm đó rất nhạy, nhiều trường hợp biên đã chốt qua nhiều phiên) để lấy vùng [cao,thấp] của
+  // đúng cây nến gốc làm vùng POI (xấp xỉ OB/Extreme, không phải scan nhiều nến tìm OB thân ngược màu).
+  function poiOriginIdx(c, dir, price, upTo, win = 3000) {
+    const lim = Math.max(0, upTo - win);
+    for (let j = upTo; j >= lim; j--) {
+      if (dir === 1 ? Math.abs(c[j].low - price) < 0.01 : Math.abs(c[j].high - price) < 0.01) return j;
+    }
+    return null;
+  }
+  function poiZones(c, MSE) {
+    const evAt = new Map(), chAt = new Map();
+    for (const e of MSE) {
+      if (["Major", "Minor"].includes(e.kind) && e.of) { if (!evAt.has(e.i)) evAt.set(e.i, []); evAt.get(e.i).push(e); }
+      if (e.kind === "CHoCH") { if (!chAt.has(e.i)) chAt.set(e.i, []); chAt.get(e.i).push(e); }
+    }
+    const supp = [], res = [];
+    const out = new Array(c.length);
+    for (let i = 0; i < c.length; i++) {
+      const k = c[i];
+      // gỡ POI bị chính cây này đóng cửa phá qua TRƯỚC khi thêm POI mới (cùng nguyên tắc đã sửa ở mục A)
+      for (let j = supp.length - 1; j >= 0; j--) if (k.close < supp[j].bot) supp.splice(j, 1);
+      for (let j = res.length - 1; j >= 0; j--) if (k.close > res[j].top) res.splice(j, 1);
+      // 18/12 (mục F, người dùng chốt): "đã khai thác" (z.touched) = giá đã GIAO DỊCH vào vùng ở 1 cây SAU cây tạo ra vùng
+      // (i > z.i, không tính cây gốc là tự chạm); "tạo internal" (z.internal, điều kiện 3 = 1 AND 2 AND 3 lồng nhau) = SAU
+      // KHI đã touched, có sự kiện CHoCH cùng chiều tại CHÍNH khung neo (dùng chung MSE đã tính cho khung này — xấp xỉ có
+      // chủ đích, không dò khung nhỏ hơn riêng, vì CHoCH tại khung neo là xác nhận đảo chiều mạnh hơn, đã sẵn dữ liệu).
+      const chs = chAt.get(i);
+      for (const z of supp) {
+        if (i > z.i) {
+          if (z.touched == null && k.low <= z.top && k.high >= z.bot) z.touched = i;
+          if (z.touched != null && z.internal == null && chs && chs.some((e) => e.dir === 1)) z.internal = i;
+        }
+      }
+      for (const z of res) {
+        if (i > z.i) {
+          if (z.touched == null && k.low <= z.top && k.high >= z.bot) z.touched = i;
+          if (z.touched != null && z.internal == null && chs && chs.some((e) => e.dir === -1)) z.internal = i;
+        }
+      }
+      const evs = evAt.get(i);
+      if (evs) for (const e of evs) {
+        const oi = poiOriginIdx(c, e.dir, e.of[0], i);
+        if (oi == null) continue;
+        const oc = c[oi], zone = { top: oc.high, bot: oc.low, i: oi, touched: null, internal: null };
+        if (e.dir === 1) { if (!supp.some((z) => z.i === oi)) { supp.push(zone); if (supp.length > 30) supp.shift(); } }
+        else if (e.dir === -1) { if (!res.some((z) => z.i === oi)) { res.push(zone); if (res.length > 30) res.shift(); } }
+      }
+      // snapshot: deep-copy (toàn trường đều nguyên thuỷ) để KHÔNG bị thay đổi ngược bởi mutation của cây sau (nhân quả)
+      out[i] = { supp: supp.map((z) => ({ ...z })), res: res.map((z) => ({ ...z })) };
+    }
+    return out;
+  }
+  // điều kiện 1: vùng còn hiệu lực + chồng lấn (giữ nguyên hành vi cũ — dùng để so sánh thống kê có/không phân biệt Kiểu)
+  function poiOverlap(lo, hi, side, state) {
+    const list = side === 1 ? state.supp : state.res;
+    return list.some((z) => lo <= z.top && hi >= z.bot);
+  }
+  // 18/12 (mục F, đúng luật Kiểu ①/②): vùng CHƯA từng bị khai thác → điều kiện 1 (còn hiệu lực + chồng lấn) là đủ (Kiểu①);
+  // vùng ĐÃ bị khai thác → cần đã "tạo internal" (điều kiện 3, tức đã có cả 1+2+3) tại khung neo mới coi là sẵn sàng (Kiểu②).
+  function poiActive(lo, hi, side, state) {
+    const list = side === 1 ? state.supp : state.res;
+    return list.some((z) => lo <= z.top && hi >= z.bot && (z.touched == null || z.internal != null));
+  }
+  // nơi gọi (fbSetups/breakSetups/sweepEarly) tự dựng htf = SMC.aggregate(nến có sẵn, sec) hoặc nến khung lớn đã cache,
+  // rồi htfMs = SMC.structure(htf), htfMSE = SMC.mainStruct(htf, htfMs), htfPoi = SMC.poiZones(htf, htfMSE),
+  // cuối cùng poiAt = SMC.poiLookup(htf, htfPoi, sec) để truyền vào opt.poiAt của engine. Nhân quả: chỉ dùng cây HTF đã ĐÓNG CỬA.
+  function poiLookup(htf, htfPoi, sec) {
+    return (t) => {
+      let lo = 0, hi = htf.length - 1, ans = -1;
+      while (lo <= hi) { const mid = (lo + hi) >> 1; if (htf[mid].time + sec <= t) { ans = mid; lo = mid + 1; } else hi = mid - 1; }
+      return ans >= 0 ? htfPoi[ans] : { supp: [], res: [] };
+    };
+  }
+
+  // 23/12 — POI v2 cho khung neo (doc bildol-fb-dang-ky-poi-v2-23-12.md), khớp fbZ*/htfSw trong Bildol_SMC_FB.pine 12-23 AF.
+  // Vùng OB (nến ngược màu cuối trước cú đẩy) + râu đỉnh/đáy; giữ mọi vùng còn hiệu lực; đã khai thác (26/12 21:52) = active rồi chạy đủ 1 nhịp (cặp đỉnh–đáy).
+  function poiV2(h,o={}){const ms=structure(h,1.5),out=[],mx=o.max??99,L={d:[],s:[]};
+   const add=(a,z)=>{if(!a.some(x=>x.i===z.i&&x.k===z.k)){a.push({...z,t:false,used:false,st:0,n:false});if(a.length>30)a.shift()}};
+   for(let i=0;i<h.length;i++){const m=ms[i],k=h[i],p=h[i-1]||k,bf=k.close>p.high&&k.close>k.open,tf=k.close<p.low&&k.close<k.open;
+    L.d=L.d.filter(z=>k.close>=z.bot);L.s=L.s.filter(z=>k.close<=z.top);
+    for(const [a,g] of [[L.d,1],[L.s,-1]])for(const z of a){
+     if(k.low<=z.top&&k.high>=z.bot)z.t=true;
+     if(z.used){const mk=g===1?bf:tf,op=g===1?tf:bf;if(z.st===0&&z.t2&&mk)z.st=1;else if(z.st===1){if(mk)z.st=2;else if(op)z.st=0;}
+       if(k.low<=z.top&&k.high>=z.bot)z.t2=true;
+       if(z.st===2&&m.ev===2*g)z.n=true}
+     else if(z.t){if(g===1?bf:tf)z.leg=true;else if((g===1?tf:bf)&&z.leg)z.used=true}}
+    const ob=(ix,g)=>{for(let q=ix;q>=Math.max(0,ix-5);q--)if(g===1?h[q].close<h[q].open:h[q].close>h[q].open)return q;return ix};
+    if(m.nBot&&m.oBot!=null){const q=ob(m.oBotI,1);add(L.d,{k:'ob',i:m.oBotI,bot:m.oBot,top:h[q].high})}
+    if(m.nTop&&m.oTop!=null){const q=ob(m.oTopI,-1);add(L.s,{k:'ob',i:m.oTopI,top:m.oTop,bot:h[q].low})}
+    if(m.tBot!=null||m.nBot){const q=m.tBot!=null?m.tBotI:m.oBotI;add(L.d,{k:'w',i:q,bot:h[q].low,top:Math.min(h[q].open,h[q].close)})}
+    if(m.tTop!=null||m.nTop){const q=m.tTop!=null?m.tTopI:m.oTopI;add(L.s,{k:'w',i:q,top:h[q].high,bot:Math.max(h[q].open,h[q].close)})}
+    L.d=L.d.filter(z=>k.close>=z.bot);L.s=L.s.filter(z=>k.close<=z.top);
+    const cp=(a,g)=>a.map(z=>({top:z.top,bot:z.bot,ok:!z.used||z.n,t:z.used,k:z.k})).sort((x,y)=>g===1?y.top-x.top:x.bot-y.bot).slice(0,mx);
+    out.push({d:cp(L.d,1),s:cp(L.s,-1)});}
+   return out}
+  // 24/12 10:07 (người dùng, 2 ca 23/12 11:45 và 20:45): đáy (đỉnh) TẠM đã hình thành đủ, giá đã hồi ≥ 50% nhịp tạo ra nó → nến ĐÓNG CỬA phá qua
+  // cũng là cú phá Major để xét FB. CHỈ dùng cho FB: không đổi cấu trúc, không vẽ nhãn Major trên SMC-LIQ. Thay chốt 23/12 14:37 riêng cho FB.
+  // Nhịp tạo ra đáy = từ đỉnh cao nhất kể từ lần gần nhất giá thấp hơn đáy đó; hồi = High cao nhất từ sau cây đáy tới trước cây phá.
+  function tempBreaks(c, ms, MSE) {
+    const out = [], ev = new Set(MSE.filter((e) => e.kind === "Major" || e.kind === "Minor").map((e) => e.i + "|" + e.dir));
+    for (const s of [1, -1]) {
+      const H = (i) => (s === 1 ? c[i].high : -c[i].low), Lo = (i) => (s === 1 ? c[i].low : -c[i].high), C = (i) => s * c[i].close; let A = [];
+      for (let i = 1; i < c.length; i++) {
+        const m = ms[i] || {}; let best = null;
+        for (const x of A) if (C(i) < x.p) {
+          let hi = -Infinity; for (let k = x.i + 1; k < i; k++) hi = Math.max(hi, H(k));
+          const r = x.o > x.p ? (hi - x.p) / (x.o - x.p) : 0;
+          if (r >= 0.5 && (!best || x.i > best.x.i)) best = { x, r };
+        }
+        A = A.filter((x) => C(i) >= x.p);
+        if (best && !ev.has(i + "|" + -s)) out.push({ i, kind: "Major", dir: -s, p: s * best.x.p, from: best.x.i, pct: best.r, tmp: true });
+        const f = s * m.fm, B = s === 1 ? m.tBot : m.tTop, bI = s === 1 ? m.tBotI : m.tTopI, T = s === 1 ? m.tTop : m.tBot, tI = s === 1 ? m.tTopI : m.tBotI;
+        if (B != null && bI != null && (f === 2 || (f === -1 && T != null && bI < tI)) && !A.some((x) => x.i === bI)) {
+          let o = -Infinity; for (let k = bI; k >= Math.max(0, bI - 400) && !(k < bI && Lo(k) < s * B); k--) o = Math.max(o, H(k));
+          A.push({ p: s * B, i: bI, o }); if (A.length > 8) A.shift();
+        }
+      }
+    }
+    return out.sort((a, b) => a.i - b.i);
+  }
+  // 24/12 08:36 + 13:09 (người dùng chốt): đáy khung neo TẠO Ở DISCOUNT, chưa bị khung neo ĐÓNG CỬA phá → còn ưu tiên chờ Buy dù sau đó có nến tạo đỉnh;
+  // đỉnh TẠO Ở PREMIUM, chưa bị phá → còn ưu tiên chờ Sell. Không bắt buộc nến xác nhận (o.needCf = true để bắt buộc).
+  // Vị trí đáy/đỉnh đo theo vùng đỉnh–đáy còn hiệu lực ngay TRƯỚC nến tạo. Dựa vào đáy cũ thì đáy setup phải về OTE/Extreme (từ 0.618 trở về mốc 1).
+  // Nến tạo gần nhất nằm sai phía vùng thì không mở chiều của nó khi phía kia đang còn ưu tiên. Trả (t, s, giá đáy/đỉnh setup) => s hoặc 0.
+  function anchorHoldAt(h, sec, o = {}) {
+    const st = [], A = { 1: null, "-1": null }, ms = structure(h, 1.5), oT = [], oB = []; let z = 0, rT = null, rB = null;
+    const live = (x) => !!(x && x.ok && (!o.needCf || x.cf));
+    for (let i = 0; i < h.length; i++) {
+      const k = h[i], m = ms[i] || {}, f = i ? (isBF(h, i) ? 1 : isTF(h, i) ? -1 : 0) : 0;
+      for (const s of [1, -1]) { const a = A[s]; if (a) { a.far = s === 1 ? Math.max(a.far, k.high) : Math.min(a.far, k.low); if (s === 1 ? k.close < a.ext : k.close > a.ext) A[s] = null; } }
+      if (f) {
+        if (z !== f) {
+          let q0 = i; do { q0--; } while (q0 > 0 && i - q0 < 60 && !(f === 1 ? isBF(h, q0) : isTF(h, q0))); q0 = Math.max(q0, 0);
+          let e = null, ei = i; for (let q = q0; q <= i; q++) { const v = f === 1 ? h[q].low : h[q].high; if (e == null || (f === 1 ? v <= e : v >= e)) { e = v; ei = q; } }
+          let far = f === 1 ? h[ei].high : h[ei].low; for (let q = ei; q <= i; q++) far = f === 1 ? Math.max(far, h[q].high) : Math.min(far, h[q].low);
+          const pos = rT != null && rB != null && rT > rB ? (e - rB) / (rT - rB) : null;
+          A[f] = { ext: e, far, cf: false, pos, ok: pos == null || (f === 1 ? pos < 0.5 : pos >= 0.5) };
+        } else if (A[f]) A[f].cf = true;
+        z = f;
+      }
+      // vùng đỉnh–đáy còn hiệu lực (khớp FBBT.htfRange / htfSw Pine) — dùng cho nến SAU
+      for (let j = oT.length - 1; j >= 0; j--) if (k.close > oT[j].p) oT.splice(j, 1);
+      for (let j = oB.length - 1; j >= 0; j--) if (k.close < oB[j].p) oB.splice(j, 1);
+      if (m.nTop && m.oTop != null && !oT.some((x) => x.i === m.oTopI)) oT.push({ p: m.oTop, i: m.oTopI });
+      if (m.tTop != null && !oT.some((x) => x.i === m.tTopI)) oT.push({ p: m.tTop, i: m.tTopI });
+      if (m.nBot && m.oBot != null && !oB.some((x) => x.i === m.oBotI)) oB.push({ p: m.oBot, i: m.oBotI });
+      if (m.tBot != null && !oB.some((x) => x.i === m.tBotI)) oB.push({ p: m.tBot, i: m.tBotI });
+      rT = oT.length ? oT[oT.length - 1].p : null; rB = oB.length ? oB[oB.length - 1].p : null;
+      st.push({ z, 1: A[1] && { ...A[1] }, "-1": A[-1] && { ...A[-1] } });
+    }
+    const fn = (t, s, bot) => {
+      let a = 0, b = h.length - 1, k = -1; while (a <= b) { const q = (a + b) >> 1; if (h[q].time + sec <= t) { k = q; a = q + 1; } else b = q - 1; }
+      if (k < 0) return 0; const x = st[k], d = x[s];
+      if (x.z === s && ((d && d.ok) || !live(x[-s]))) return s;
+      if (!live(d)) return 0; const lv = d.far - 0.618 * (d.far - d.ext);
+      return (s === 1 ? bot <= lv : bot >= lv) ? s : 0;
+    };
+    fn.st = st; return fn;
+  }
+  // 23/12 13:16 (người dùng): chiều nến tạo gần nhất ĐÃ ĐÓNG của khung neo tại t (1 tạo đáy, -1 tạo đỉnh, 0 chưa có). Khớp fbNT() Pine.
+  // Dùng: opt.poiHard = (t, s, lo, hi) => formAt(t) === s && poiAt(t, s, lo, hi)
+  function anchorFormAt(h, sec) {
+    const f = []; let z = 0; for (let i = 0; i < h.length; i++) { if (isBF(h, i)) z = 1; else if (isTF(h, i)) z = -1; f.push(z); }
+    return (t) => { let a = 0, b = h.length - 1, k = -1; while (a <= b) { const q = (a + b) >> 1; if (h[q].time + sec <= t) { k = q; a = q + 1; } else b = q - 1; } return k < 0 ? 0 : f[k]; };
+  }
+  // hàm lọc cho opt.poiHard của fbSetups: chỉ dùng nến khung neo ĐÃ ĐÓNG
+  function poiV2At(h, Z, sec) {
+    return (t, s, lo, hi) => {
+      let a = 0, b = h.length - 1, k = -1; while (a <= b) { const q = (a + b) >> 1; if (h[q].time + sec <= t) { k = q; a = q + 1; } else b = q - 1; }
+      return k >= 0 && (s === 1 ? Z[k].d : Z[k].s).some((z) => z.ok && lo <= z.top && hi >= z.bot);
+    };
+  }
   function analyze(c, h4c, sec, opt) {
     const res = { ms: [], events: [], sweeps: [], sweepsShow: [], forms: [], liqH: [], liqL: [], tl: null, orders: [], frame: null, struct: "", plan: [] };
     if (c.length < 10 || h4c.length < 10) return res;
@@ -876,12 +1556,15 @@ const SMC = (() => {
       // res.sweeps (dữ liệu gốc) không đổi vì KB2/HEDGE đang dùng.
       for (const side of ["top", "bot"]) {
         const raw = L.sw[i] ? (side === "top" ? L.sw[i].bear : L.sw[i].bull) || [] : [];
-        const t = [...MSE.sweeps.filter((w) => w.i === i && w.side === side).map((w) => w.txt), ...raw.filter((x) => !/gần nhất/.test(x))];
+        // 17/12 (người dùng, ca Gold M15 TVC 02/12 10:15): quét $ đỉnh/đáy GẦN NHẤT (cả tạm) cũng vẽ ✕$ + đường $ tới cây quét
+        const t = [...MSE.sweeps.filter((w) => w.i === i && w.side === side).map((w) => w.txt), ...raw];
         if (t.length) {
           // mức sâu nhất của cú quét ($ và EQH/EQL có giá; trendline không) — để ẩn nhãn khi mức bị phá (20/11 21:14)
           const lv = t.filter((x) => !/trendline/.test(x)).map((x) => parseFloat((x.match(/([\d.]+)\s*$/) || [])[1])).filter((x) => isFinite(x));
           const tlp = L.sw[i] && t.some((x) => /trendline/.test(x)) ? (side === "top" ? L.sw[i].bearTl : L.sw[i].bullTl) : null;
-          res.sweepsShow.push({ i, side, txt: t.join(" + "), lvl: lv.length ? (side === "top" ? Math.max(...lv) : Math.min(...lv)) : null, tl: tlp && tlp.b.i > tlp.a.i ? tlp : null });
+          const eq = L.sw[i] ? (side === "top" ? L.sw[i].bearEq : L.sw[i].bullEq) : null; // 16/12 (a): đường EQH/EQL đã quét, dừng ở cây quét
+          const nr = L.sw[i] ? (side === "top" ? L.sw[i].bearNr : L.sw[i].bullNr) : null;
+          res.sweepsShow.push({ i, side, txt: t.join(" + "), lvl: lv.length ? (side === "top" ? Math.max(...lv) : Math.min(...lv)) : null, tl: tlp && tlp.b.i > tlp.a.i ? tlp : null, eq, nr });
         }
       }
     }
@@ -900,7 +1583,8 @@ const SMC = (() => {
     if (opt.tfSec === 300 || opt.tfSec === 900) res.kb4 = kb4Setup(c, ms, h4c, sec, opt);
     if (res.kb4 && res.kb4.side && !res.kb4.noise) { const sg0 = res.kb4.side === "BUY" ? 1 : -1; res.kb4.more = kb4More(c, ms, sg0, opt, res.kb4.hi != null ? res.kb4 : null); }
     if (opt.tfSec === 900) res.kb8 = kb8Setup(c, ms, opt);
-    res.ms = ms; res.liqH = L.liqH; res.liqL = L.liqL; res.tl = L.tl; res.forms = formMarks(c, ms);
+    res.re = reEntry(c, L, MSE.dir, { tfSec: opt.tfSec, slBuf: opt.slBuf });
+    res.ms = ms; res.liqH = L.liqH; res.liqL = L.liqL; res.tl = L.tl; res.tlB = L.tlB; res.forms = formMarks(c, ms);
     // chỉ hiển thị: nến quét mức H4 cũ khi đang xem H4 (không tạo lệnh)
     if (sec === opt.tfSec) {
       const O = oldLevels(c, ms);
@@ -977,6 +1661,6 @@ const SMC = (() => {
     return Math.max(d0 - Math.ceil((nBars * tfSec * 1.4) / day) * day, h4From);
   }
 
-  return { kb8Setup, h4Noise, structure, mainStruct, liquidity, oldLevels, kb1v3, kb1v3Fill, kb4, kb4Setup, formMarks, analyze, htfAt, closedIdx, fxOpen, bucketOf, aggregate, ltfStart, nyOffset, setH24 };
+  return { tempBreaks, anchorHoldAt, anchorFormAt, poiV2, poiV2At, fbSetups, breakSetups, sweepEarly, reEntry, kb8Setup, h4Noise, structure, mainStruct, poiZones, poiOverlap, poiActive, poiLookup, liquidity, oldLevels, kb1v3, kb1v3Fill, kb4, kb4Setup, formMarks, analyze, htfAt, closedIdx, fxOpen, bucketOf, aggregate, ltfStart, nyOffset, setH24 };
 })();
 if (typeof module !== "undefined") module.exports = SMC;

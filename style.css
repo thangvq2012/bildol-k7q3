@@ -187,3 +187,9 @@ html { -webkit-text-size-adjust: 100%; }
 .expmap .htable td:first-child { white-space: normal; }
 .expmap .small { margin: 8px 0 4px; }
 .hedgep .htable th, .hedgep .htable td { padding-left: 4px; padding-right: 4px; }
+
+/* 26/12: BƯỚC 1 · chiến lược H4 */
+.h4plan { position: absolute; top: 32px; left: 50%; transform: translateX(-50%); z-index: 6; display: flex; flex-direction: column; text-align: center; font: 11px var(--f-data); color: #c9d1d9; background: rgba(11,14,18,.9); border: 1px solid var(--line); border-radius: 4px; overflow: hidden; pointer-events: none; max-width: 92%; }
+.h4plan[hidden] { display: none; }
+.h4plan b { padding: 3px 10px; font-size: 13px; color: #fff; background: #59606b; } .h4plan.buy b { background: #1f9d6d; } .h4plan.sell b { background: #c8423a; }
+.h4plan span { padding: 2px 10px; }
